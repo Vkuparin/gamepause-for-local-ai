@@ -536,10 +536,10 @@ fn is_timeout(transport: &ureq::Transport) -> bool {
         let Some(source) = current else {
             return false;
         };
-        if let Some(io_error) = source.downcast_ref::<std::io::Error>() {
-            if io_error.kind() == std::io::ErrorKind::TimedOut {
-                return true;
-            }
+        if let Some(io_error) = source.downcast_ref::<std::io::Error>()
+            && io_error.kind() == std::io::ErrorKind::TimedOut
+        {
+            return true;
         }
         current = source.source();
     }

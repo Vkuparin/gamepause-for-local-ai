@@ -1775,14 +1775,12 @@ fn native_working_dir_rules() {
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use super::probe::{
     BusyObservation, MAX_PROBE_DEADLINE, MAX_PROBE_RESPONSE_BYTES, PROBE_DEADLINE, Probe,
     ProbeCategory, ProbeKind, ReadyObservation,
 };
-use super::target::{EngineOs, Helper, HelperState, Observation};
-use crate::process_session::{Found, Launch, seal_value};
+use crate::process_session::seal_value;
 
 /// One scripted server response.
 struct Scripted {
