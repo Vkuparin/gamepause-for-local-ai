@@ -1855,7 +1855,7 @@ impl Recorder {
         let recorded = Arc::clone(&requests);
         let handle = std::thread::spawn(move || {
             let started = Instant::now();
-            let mut script = script.into_iter();
+            let mut script = script.into_iter().peekable();
             let mut last = started;
             loop {
                 // Safety valve: the thread never outlives the test.
@@ -2094,8 +2094,9 @@ fn configured_probe_failure_is_never_unmonitored_or_idle() {
         busy.observation,
         BusyObservation::Unknown(ProbeCategory::ListenerMismatch)
     );
+    let requests = recorder.requests();
     recorder.join();
-    assert_eq!(recorder.requests().len(), 1);
+    assert_eq!(requests.len(), 1);
 }
 
 #[test]
