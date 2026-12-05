@@ -164,14 +164,33 @@ pub struct LauncherPlan {
     pub interpreter: Option<PathBuf>,
 }
 
+/// Ordinary spelling of a launcher path for a command line that another
+/// program parses. `std::fs::canonicalize` yields Windows paths with a
+/// `\\?\` extended-length prefix; cmd.exe and PowerShell cannot parse that
+/// prefix and refuse the script, so the command line uses the normal form.
+/// The path is already fully resolved, so stripping the prefix re-introduces
+/// no path-resolution risk. `CreateProcessW` itself still receives the
+/// canonical application path, which it understands.
+fn command_line_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) => rest.to_string(),
+        None => text.into_owned(),
+    }
+}
+
 /// Build the (lpApplicationName, lpCommandLine) pair for a plan. The
 /// returned command line is exact: quoted argv[0], validated quoting, no
 /// arguments. Callers must never log or seal it.
 pub fn build_command(plan: &LauncherPlan) -> Result<(PathBuf, String)> {
+    // The launcher path is canonical and on Windows carries a `\\?\`
+    // extended-length prefix that cmd.exe and PowerShell cannot parse, so
+    // the command line uses the ordinary spelling (see command_line_path).
+    let launcher_arg = command_line_path(&plan.launcher);
     match plan.kind {
         LauncherKind::Executable => Ok((
             plan.launcher.clone(),
-            format!("\"{}\"", plan.launcher.display()),
+            format!("\"{launcher_arg}\""),
         )),
         LauncherKind::Batch | LauncherKind::CommandScript => {
             let cmd = plan
@@ -186,9 +205,8 @@ pub fn build_command(plan: &LauncherPlan) -> Result<(PathBuf, String)> {
             Ok((
                 cmd.clone(),
                 format!(
-                    "\"{}\" /D /V:OFF /S /C \"\"{}\"\"",
-                    cmd.display(),
-                    plan.launcher.display()
+                    "\"{}\" /D /V:OFF /S /C \"\"{launcher_arg}\"\"",
+                    cmd.display()
                 ),
             ))
         }
@@ -201,11 +219,7 @@ pub fn build_command(plan: &LauncherPlan) -> Result<(PathBuf, String)> {
             // the machine policy decides, and the path is only quoted.
             Ok((
                 powershell.clone(),
-                format!(
-                    "\"{}\" -NoProfile -File \"{}\"",
-                    powershell.display(),
-                    plan.launcher.display()
-                ),
+                format!("\"{}\" -NoProfile -File \"{launcher_arg}\"", powershell.display()),
             ))
         }
     }

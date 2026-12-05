@@ -669,6 +669,39 @@ fn build_command_shapes_are_exact() {
 }
 
 #[test]
+fn build_command_strips_the_verbatim_prefix_from_the_command_line() {
+    // resolve_plan canonicalizes, and std::fs::canonicalize returns Windows
+    // paths with a `\\?\` extended-length prefix. cmd.exe and PowerShell
+    // cannot parse that prefix and refuse the script, so build_command hands
+    // them the ordinary spelling. The canonical application path is still
+    // what CreateProcessW receives, which it understands.
+    let bat = LauncherPlan {
+        kind: LauncherKind::Batch,
+        launcher: r"\\?\C:\AI\engine\start.bat".into(),
+        working_dir: r"\\?\C:\AI\engine".into(),
+        interpreter: Some(r"C:\Windows\System32\cmd.exe".into()),
+    };
+    let (application, command) = build_command(&bat).unwrap();
+    assert_eq!(application, Path::new(r"C:\Windows\System32\cmd.exe"));
+    assert_eq!(
+        command,
+        r#""C:\Windows\System32\cmd.exe" /D /V:OFF /S /C ""C:\AI\engine\start.bat""#
+    );
+
+    // The direct executable keeps its canonical application path; only the
+    // quoted argv[0] in the command line is normalized.
+    let exe = LauncherPlan {
+        kind: LauncherKind::Executable,
+        launcher: r"\\?\C:\AI\engine\engine.exe".into(),
+        working_dir: r"\\?\C:\AI\engine".into(),
+        interpreter: None,
+    };
+    let (application, command) = build_command(&exe).unwrap();
+    assert_eq!(application, Path::new(r"\\?\C:\AI\engine\engine.exe"));
+    assert_eq!(command, r#""C:\AI\engine\engine.exe""#);
+}
+
+#[test]
 fn script_launches_require_a_resolved_interpreter() {
     // A script kind without its resolved system interpreter is refused,
     // never silently run through a PATH search or an implicit shell.
@@ -1517,37 +1550,12 @@ fn native_launch_batch_and_cmd_wrappers() {
         );
         assert!(cmd.is_file());
         let mut os = WindowsEngineOs;
-        let (application, command_line) = build_command(&plan).unwrap();
-        eprintln!(
-            "DBG launch: app={application:?} cmdline={command_line:?} plan_cwd={:?}",
-            plan.working_dir
-        );
         let (helper, receipt) = os.start_launcher(&plan).unwrap();
-        eprintln!("DBG started pid={}", receipt.pid);
         assert_eq!(receipt.pid, helper.pid());
         assert_eq!(receipt.image, plan.launcher);
-        // DIAGNOSTIC: poll helper state and record files together.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let (cwd, sentinel) = loop {
-            if let (Ok(s), Ok(c)) = (
-                std::fs::read_to_string(record.join("sentinel.txt")),
-                std::fs::read_to_string(record.join("cwd.txt")),
-            ) {
-                break (c, s);
-            }
-            let state = os.helper_exited(&helper).unwrap();
-            eprintln!(
-                "DBG poll: state={state:?} record_dir={} sentinel_file={} cwd_file={}",
-                record.exists(),
-                record.join("sentinel.txt").exists(),
-                record.join("cwd.txt").exists()
-            );
-            assert!(
-                Instant::now() < deadline,
-                "the fixture engine never recorded its launch"
-            );
-            std::thread::sleep(Duration::from_millis(1000));
-        };
+        // The wrapper really ran: the engine started from it, inherited
+        // its environment and the plan's working directory.
+        let (cwd, sentinel) = wait_record(&record);
         assert_eq!(sentinel, "from-wrapper");
         assert_eq!(
             canonical_of(Path::new(&cwd)),
