@@ -1517,12 +1517,37 @@ fn native_launch_batch_and_cmd_wrappers() {
         );
         assert!(cmd.is_file());
         let mut os = WindowsEngineOs;
+        let (application, command_line) = build_command(&plan).unwrap();
+        eprintln!(
+            "DBG launch: app={application:?} cmdline={command_line:?} plan_cwd={:?}",
+            plan.working_dir
+        );
         let (helper, receipt) = os.start_launcher(&plan).unwrap();
+        eprintln!("DBG started pid={}", receipt.pid);
         assert_eq!(receipt.pid, helper.pid());
         assert_eq!(receipt.image, plan.launcher);
-        // The wrapper really ran: the engine started from it, inherited
-        // its environment and the plan's working directory.
-        let (cwd, sentinel) = wait_record(&record);
+        // DIAGNOSTIC: poll helper state and record files together.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let (cwd, sentinel) = loop {
+            if let (Ok(s), Ok(c)) = (
+                std::fs::read_to_string(record.join("sentinel.txt")),
+                std::fs::read_to_string(record.join("cwd.txt")),
+            ) {
+                break (c, s);
+            }
+            let state = os.helper_exited(&helper).unwrap();
+            eprintln!(
+                "DBG poll: state={state:?} record_dir={} sentinel_file={} cwd_file={}",
+                record.exists(),
+                record.join("sentinel.txt").exists(),
+                record.join("cwd.txt").exists()
+            );
+            assert!(
+                Instant::now() < deadline,
+                "the fixture engine never recorded its launch"
+            );
+            std::thread::sleep(Duration::from_millis(1000));
+        };
         assert_eq!(sentinel, "from-wrapper");
         assert_eq!(
             canonical_of(Path::new(&cwd)),
