@@ -22,7 +22,7 @@ use anyhow::{Context, Result, bail};
 use diagnostics::cli_version_tag;
 use identity::identity_matches;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use std::{
@@ -404,7 +404,7 @@ impl LMStudio {
     pub fn cli(&self, args: &[&str]) -> Result<Value> {
         let output = run_command(&self.lms.to_string_lossy(), args, Duration::from_secs(25))?;
         if args.contains(&"--json") {
-            Ok(serde_json::from_slice(&output)?)
+            parse_lms_json(&output)
         } else {
             Ok(Value::Null)
         }
@@ -458,6 +458,66 @@ pub fn server_state(server: &Value) -> (bool, Option<u16>) {
         .unwrap_or(false);
     let port = server.get("port").and_then(Value::as_u64).map(|p| p as u16);
     (running, port)
+}
+
+/// Parse the stdout of an `lms ... --json` call into a JSON value.
+///
+/// LM Studio's CLI sometimes writes non-JSON noise to stdout around the payload
+/// (a leading blank line, a "Starting local model service..." notice, a UTF-8
+/// BOM or ANSI colour codes). A strict parse then fails with a bare position
+/// error such as `expected value at line 2 column 1`, which hard-fails pausing.
+/// This keeps the strict parse for clean output and otherwise recovers the
+/// first complete JSON value, so stray log lines can never break pausing. When
+/// the output holds no JSON at all, the error carries a self-describing excerpt
+/// instead of a cryptic position.
+fn parse_lms_json(output: &[u8]) -> Result<Value> {
+    if let Ok(value) = serde_json::from_slice::<Value>(output) {
+        return Ok(value);
+    }
+    let text = String::from_utf8_lossy(output);
+    if let Some(value) = first_json_value(&text) {
+        return Ok(value);
+    }
+    let excerpt = sanitize_excerpt(&text);
+    if excerpt.is_empty() {
+        bail!("LM Studio returned empty output instead of JSON");
+    }
+    bail!("LM Studio returned non-JSON output: {excerpt}");
+}
+
+/// Return the first complete JSON object or array in `s`, skipping surrounding
+/// noise. Every `{`/`[` start is tried and the deserializer parses exactly one
+/// value while ignoring trailing bytes, so a brace inside a warning line or an
+/// ANSI escape cannot mask the real payload that follows it.
+fn first_json_value(s: &str) -> Option<Value> {
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() {
+        if bytes[start] == b'{' || bytes[start] == b'[' {
+            let mut de = serde_json::Deserializer::from_str(&s[start..]);
+            if let Ok(value) = Value::deserialize(&mut de) {
+                return Some(value);
+            }
+        }
+        start += 1;
+    }
+    None
+}
+
+/// Collapse `s` to a single-line excerpt free of control characters, capped so a
+/// wall of output cannot flood the error message.
+fn sanitize_excerpt(s: &str) -> String {
+    let spaced: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let joined = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    if joined.chars().count() > 200 {
+        let head: String = joined.chars().take(200).collect();
+        format!("{head}...")
+    } else {
+        joined
+    }
 }
 
 impl Backend for LMStudio {

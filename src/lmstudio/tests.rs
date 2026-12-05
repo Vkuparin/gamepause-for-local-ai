@@ -641,3 +641,51 @@ fn recovery_loadout_inventory_requires_exact_quantization_and_bounded_unique_res
         .collect::<Vec<_>>();
     assert!(loadout::inventory(&oversized).is_err());
 }
+
+#[test]
+fn parse_lms_json_accepts_clean_output() {
+    // Strict path: clean JSON parses as-is, trailing whitespace included.
+    assert_eq!(
+        parse_lms_json(b"{\"running\":true,\"port\":1234}\n").unwrap(),
+        json!({"running": true, "port": 1234})
+    );
+    assert_eq!(
+        parse_lms_json(b"[{\"identifier\":\"chat\"}]\n").unwrap(),
+        json!([{"identifier": "chat"}])
+    );
+    assert_eq!(parse_lms_json(b"[]\n").unwrap(), json!([]));
+}
+
+#[test]
+fn parse_lms_json_recovers_payload_from_noisy_output() {
+    // LM Studio 0.4.29 prints a notice line before the JSON payload.
+    let notice = b"\nLM Studio server is not running.\n{\"running\":false,\"port\":1234}\n";
+    assert_eq!(
+        parse_lms_json(notice).unwrap(),
+        json!({"running": false, "port": 1234})
+    );
+    // A stray brace inside a warning line must not mask the real payload.
+    let decoy = b"warning: {deprecated} flag\n[{\"identifier\":\"chat\"}]\n";
+    assert_eq!(parse_lms_json(decoy).unwrap(), json!([{"identifier": "chat"}]));
+    // Noise after the payload is ignored.
+    let trailing = b"{\"running\":true}\nserver ready\n";
+    assert_eq!(parse_lms_json(trailing).unwrap(), json!({"running": true}));
+    // A UTF-8 BOM before the payload.
+    let bom = "\u{feff}{\"running\":true}".as_bytes();
+    assert_eq!(parse_lms_json(bom).unwrap(), json!({"running": true}));
+    // ANSI colour codes wrapped around the payload.
+    let ansi = b"\x1b[32m{\"running\":true}\x1b[0m";
+    assert_eq!(parse_lms_json(ansi).unwrap(), json!({"running": true}));
+}
+
+#[test]
+fn parse_lms_json_reports_self_describing_error_without_json() {
+    // No JSON anywhere: the error quotes the output instead of a bare position.
+    let err = parse_lms_json(b"\nLM Studio server is not running.\n").unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("non-JSON output"), "got: {msg}");
+    assert!(msg.contains("LM Studio server is not running"), "got: {msg}");
+    // Empty output is reported distinctly.
+    let err = parse_lms_json(b"").unwrap_err();
+    assert!(err.to_string().contains("empty output"), "got: {err}");
+}
