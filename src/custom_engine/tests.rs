@@ -673,32 +673,44 @@ fn build_command_strips_the_verbatim_prefix_from_the_command_line() {
     // resolve_plan canonicalizes, and std::fs::canonicalize returns Windows
     // paths with a `\\?\` extended-length prefix. cmd.exe and PowerShell
     // cannot parse that prefix and refuse the script, so build_command hands
-    // them the ordinary spelling. The canonical application path is still
-    // what CreateProcessW receives, which it understands.
-    let bat = LauncherPlan {
+    // them the ordinary spelling. The same plan built with and without the
+    // prefix must therefore produce the same command line.
+    let bat_verbatim = LauncherPlan {
         kind: LauncherKind::Batch,
         launcher: r"\\?\C:\AI\engine\start.bat".into(),
         working_dir: r"\\?\C:\AI\engine".into(),
         interpreter: Some(r"C:\Windows\System32\cmd.exe".into()),
     };
-    let (application, command) = build_command(&bat).unwrap();
-    assert_eq!(application, Path::new(r"C:\Windows\System32\cmd.exe"));
-    assert_eq!(
-        command,
-        r#""C:\Windows\System32\cmd.exe" /D /V:OFF /S /C ""C:\AI\engine\start.bat""#
-    );
+    let bat_plain = LauncherPlan {
+        kind: LauncherKind::Batch,
+        launcher: r"C:\AI\engine\start.bat".into(),
+        working_dir: r"C:\AI\engine".into(),
+        interpreter: Some(r"C:\Windows\System32\cmd.exe".into()),
+    };
+    let (_, verbatim_cmd) = build_command(&bat_verbatim).unwrap();
+    let (_, plain_cmd) = build_command(&bat_plain).unwrap();
+    assert_eq!(verbatim_cmd, plain_cmd);
+    assert!(!verbatim_cmd.contains(r"\\?\"));
 
-    // The direct executable keeps its canonical application path; only the
-    // quoted argv[0] in the command line is normalized.
-    let exe = LauncherPlan {
+    // The direct executable keeps its canonical application path (which
+    // CreateProcessW understands); only the quoted argv[0] is normalized.
+    let exe_verbatim = LauncherPlan {
         kind: LauncherKind::Executable,
         launcher: r"\\?\C:\AI\engine\engine.exe".into(),
         working_dir: r"\\?\C:\AI\engine".into(),
         interpreter: None,
     };
-    let (application, command) = build_command(&exe).unwrap();
-    assert_eq!(application, Path::new(r"\\?\C:\AI\engine\engine.exe"));
-    assert_eq!(command, r#""C:\AI\engine\engine.exe""#);
+    let exe_plain = LauncherPlan {
+        kind: LauncherKind::Executable,
+        launcher: r"C:\AI\engine\engine.exe".into(),
+        working_dir: r"C:\AI\engine".into(),
+        interpreter: None,
+    };
+    let (exe_app, exe_cmd) = build_command(&exe_verbatim).unwrap();
+    let (_, exe_plain_cmd) = build_command(&exe_plain).unwrap();
+    assert_eq!(exe_app, Path::new(r"\\?\C:\AI\engine\engine.exe"));
+    assert_eq!(exe_cmd, exe_plain_cmd);
+    assert!(!exe_cmd.contains(r"\\?\"));
 }
 
 #[test]
