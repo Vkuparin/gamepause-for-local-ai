@@ -644,7 +644,7 @@ fn build_command_shapes_are_exact() {
     assert_eq!(application, Path::new(r"C:\Windows\System32\cmd.exe"));
     assert_eq!(
         command,
-        r#""C:\Windows\System32\cmd.exe" /D /V:OFF /S /C ""C:\AI\engine\start.bat""#
+        r#""C:\Windows\System32\cmd.exe" /D /V:OFF /S /C ""C:\AI\engine\start.bat"""#
     );
 
     // PowerShell: trusted system location, -NoProfile -File, quoted path.
@@ -1721,10 +1721,12 @@ fn native_evidence_capture_detects_edits() {
     };
     let exe_evidence = capture_evidence(&exe_plan).unwrap();
     assert!(exe_evidence.fingerprint.content.is_none());
-    assert_eq!(
-        exe_evidence.fingerprint.identity,
-        evidence.fingerprint.identity
-    );
+    // Identity is kind-independent: a fresh capture of the same current
+    // file - still spelled as a batch script here - fingerprints to the
+    // same identity and size; the executable only skips the content read.
+    let current = capture_evidence(&plan).unwrap();
+    assert_eq!(exe_evidence.fingerprint.identity, current.fingerprint.identity);
+    assert_eq!(exe_evidence.fingerprint.size, current.fingerprint.size);
 }
 
 #[test]

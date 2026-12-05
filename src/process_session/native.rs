@@ -8,7 +8,7 @@ use windows_sys::Win32::{
     Foundation::{
         CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
         ERROR_PATH_NOT_FOUND, FILETIME, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
-        WAIT_OBJECT_0,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     NetworkManagement::IpHelper::{
         GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
@@ -638,21 +638,30 @@ pub fn start_launcher(
         });
     }
     unsafe { CloseHandle(process.hThread) };
-    let created = match created_at(&Handle(process.hProcess)) {
+    // The caller owns the process handle and closes it, so the RAII wrapper
+    // must not close it here: read the creation time, then transfer
+    // ownership with forget. If the identity read fails, returning drops the
+    // wrapper, closing the handle exactly once; no handle leaks either way.
+    let owner = Handle(process.hProcess);
+    let created = match created_at(&owner) {
         Ok(created) => created,
         Err(error) => {
-            unsafe { CloseHandle(process.hProcess) };
             return Err(error).context("The launcher started but its identity is unknown");
         }
     };
+    std::mem::forget(owner);
     Ok((process.dwProcessId, created, process.hProcess))
 }
 
 /// The helper's current state: still running, or exited with this status.
 /// An unreadable exit status is an error, never a guess.
 pub fn helper_exited(handle: HANDLE) -> Result<Option<u32>> {
-    if unsafe { WaitForSingleObject(handle, 0) } != WAIT_OBJECT_0 {
-        return Ok(None);
+    // Timeout means "still running"; any other non-signalled result (a dead
+    // or invalid handle) is unreadable and must be an error, never a guess.
+    match unsafe { WaitForSingleObject(handle, 0) } {
+        WAIT_OBJECT_0 => {}
+        WAIT_TIMEOUT => return Ok(None),
+        _ => bail!("The helper's exit state cannot be read"),
     }
     let mut status = 0u32;
     if unsafe { GetExitCodeProcess(handle, &mut status) } == 0 {
