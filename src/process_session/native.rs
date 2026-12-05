@@ -10,6 +10,9 @@ use windows_sys::Win32::{
         ERROR_PATH_NOT_FOUND, FILETIME, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
         WAIT_OBJECT_0,
     },
+    NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+    },
     Networking::WinSock::AF_INET,
     Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, CreateFileW, GetFileInformationByHandle},
     System::{
@@ -19,9 +22,6 @@ use windows_sys::Win32::{
                 CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
                 TH32CS_SNAPPROCESS,
             },
-        },
-        NetworkManagement::IpHelper::{
-            GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
         },
         Threading::{
             CREATE_NEW_CONSOLE, CREATE_NO_WINDOW, CreateProcessW, GetExitCodeProcess,
@@ -377,7 +377,7 @@ pub fn file_identity(path: &str) -> Result<Option<(u64, u64)>> {
             std::ptr::null(),
             OPEN_EXISTING,
             0,
-            std::ptr::null(),
+            std::ptr::null_mut(),
         )
     };
     if raw == INVALID_HANDLE_VALUE {
@@ -596,7 +596,7 @@ pub fn start_helper(path: &str, working_dir: Option<&str>) -> Result<(u32, u64, 
     if path.contains('"') {
         bail!("The stop command path contains a quote character");
     }
-    let command_line = crate::wide(&format!("cmd.exe /c \"{path}\""));
+    let mut command_line = crate::wide(&format!("cmd.exe /c \"{path}\""));
     // Relative references inside the script resolve against the script's
     // own directory unless the profile gives another working directory.
     let directory = match working_dir {

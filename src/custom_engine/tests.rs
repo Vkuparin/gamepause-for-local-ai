@@ -596,11 +596,11 @@ impl EngineOs for FakeOs {
         self.children_result.clone().map_err(anyhow::Error::msg)
     }
     fn alive(&mut self, _found: &Found) -> anyhow::Result<bool> {
-        self.alive_result.map_err(anyhow::Error::msg)
+        self.alive_result.clone().map_err(anyhow::Error::msg)
     }
     fn terminate(&mut self, found: &Found, expected: Option<&Launch>) -> anyhow::Result<()> {
         self.terminated.push((found.pid, expected.cloned()));
-        self.terminate_result.map_err(anyhow::Error::msg)
+        self.terminate_result.clone().map_err(anyhow::Error::msg)
     }
     fn start_stop_command(
         &mut self,
@@ -613,7 +613,7 @@ impl EngineOs for FakeOs {
         Ok(Helper::new(4242, 1, std::ptr::null_mut()))
     }
     fn helper_exited(&mut self, _helper: &Helper) -> anyhow::Result<HelperState> {
-        self.helper_result.map_err(anyhow::Error::msg)
+        self.helper_result.clone().map_err(anyhow::Error::msg)
     }
     fn listener_owners(&mut self, _port: u16) -> anyhow::Result<Vec<u32>> {
         Ok(Vec::new())

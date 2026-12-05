@@ -271,7 +271,7 @@ pub fn confirm_stop<O: EngineOs + ?Sized>(
     helper: &Helper,
 ) -> Result<Confirmation> {
     match os.helper_exited(helper)? {
-        HelperState::Running => Ok(Confirmation::Running),
+        HelperState::Running => return Ok(Confirmation::Running),
         HelperState::Exited(0) => {}
         HelperState::Exited(code) => bail!(
             "The stop command exited with status {code}; recovery is retained and termination \
