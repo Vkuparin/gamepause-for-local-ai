@@ -1827,7 +1827,7 @@ impl Scripted {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RecordedRequest {
     path: String,
-    authorization: ***
+    authorization: Option<String>,
 }
 
 /// A localhost stand-in that records every request it receives and serves
@@ -2314,7 +2314,7 @@ fn bearer_is_sent_from_the_sealed_value_only() {
     assert_eq!(requests.len(), 1);
     assert_eq!(
         requests[0].authorization.as_deref(),
-        Some("Bearer ***")
+        Some("Bearer probe-sentinel-token")
     );
     recorder.join();
 }
