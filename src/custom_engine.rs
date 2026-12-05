@@ -3,13 +3,15 @@
 //! own launcher script. This facade delivers the typed profile, its
 //! structural validators and pure preset templates, plus the process
 //! boundary: identity-classified observation, exact capture, dispatch-only
-//! stop and absence confirmation. Routing, runtime wiring, HTTP probes and
-//! UI arrive with later tickets; the boundary itself is injectable and
-//! fully exercised against stand-ins in tests.
+//! stop and absence confirmation. Routing, runtime wiring and UI arrive
+//! with later tickets; the bounded read-only HTTP observation helper is
+//! here. The boundary itself is injectable and fully exercised against
+//! stand-ins in tests.
 mod config;
 mod launch;
 mod native;
 mod presets;
+mod probe;
 mod target;
 
 pub use config::{
@@ -22,6 +24,10 @@ pub use launch::{
 };
 pub use native::{WindowsEngineOs, resolve_plan};
 pub use presets::PresetTemplate;
+pub use probe::{
+    MAX_PROBE_DEADLINE, MAX_PROBE_RESPONSE_BYTES, PROBE_DEADLINE, BusyCheck, BusyObservation,
+    Probe, ProbeCategory, ProbeKind, ProbeObservation, ReadyCheck, ReadyObservation,
+};
 pub use target::{
     Candidate, Captured, Confirmation, EngineOs, Helper, HelperState, Observation, StopResult,
     capture_target, classify, confirm_gone, confirm_stop, same_instance, scan_name, stop_target,
