@@ -666,7 +666,10 @@ fn parse_lms_json_recovers_payload_from_noisy_output() {
     );
     // A stray brace inside a warning line must not mask the real payload.
     let decoy = b"warning: {deprecated} flag\n[{\"identifier\":\"chat\"}]\n";
-    assert_eq!(parse_lms_json(decoy).unwrap(), json!([{"identifier": "chat"}]));
+    assert_eq!(
+        parse_lms_json(decoy).unwrap(),
+        json!([{"identifier": "chat"}])
+    );
     // Noise after the payload is ignored.
     let trailing = b"{\"running\":true}\nserver ready\n";
     assert_eq!(parse_lms_json(trailing).unwrap(), json!({"running": true}));
@@ -684,7 +687,10 @@ fn parse_lms_json_reports_self_describing_error_without_json() {
     let err = parse_lms_json(b"\nLM Studio server is not running.\n").unwrap_err();
     let msg = err.to_string();
     assert!(msg.contains("non-JSON output"), "got: {msg}");
-    assert!(msg.contains("LM Studio server is not running"), "got: {msg}");
+    assert!(
+        msg.contains("LM Studio server is not running"),
+        "got: {msg}"
+    );
     // Empty output is reported distinctly.
     let err = parse_lms_json(b"").unwrap_err();
     assert!(err.to_string().contains("empty output"), "got: {err}");
