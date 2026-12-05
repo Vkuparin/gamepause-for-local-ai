@@ -653,9 +653,7 @@ fn build_command_shapes_are_exact() {
         kind: LauncherKind::PowerShellScript,
         launcher: r"C:\AI\engine\start.ps1".into(),
         working_dir: r"C:\AI\engine".into(),
-        interpreter: Some(
-            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".into(),
-        ),
+        interpreter: Some(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".into()),
     };
     let (application, command) = build_command(&ps1).unwrap();
     assert_eq!(
@@ -823,7 +821,9 @@ impl EngineOs for FakeOs {
     }
     fn start_launcher(&mut self, plan: &LauncherPlan) -> anyhow::Result<(Helper, LaunchReceipt)> {
         self.launched.push(plan.clone());
-        self.launch_engine_result.clone().map_err(anyhow::Error::msg)?;
+        self.launch_engine_result
+            .clone()
+            .map_err(anyhow::Error::msg)?;
         Ok((
             Helper::new(4343, 2, std::ptr::null_mut()),
             LaunchReceipt {
@@ -1441,10 +1441,7 @@ fn wait_helper_exit(os: &mut WindowsEngineOs, helper: &Helper) -> HelperState {
         if !matches!(state, HelperState::Running) {
             return state;
         }
-        assert!(
-            Instant::now() < deadline,
-            "the helper process never exited"
-        );
+        assert!(Instant::now() < deadline, "the helper process never exited");
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -1472,7 +1469,10 @@ fn native_launch_direct_executable_records_cwd_and_receipt() {
     assert_eq!(receipt.pid, helper.pid());
     assert_eq!(receipt.image, plan.launcher);
     let (cwd, sentinel) = wait_record(&record);
-    assert_eq!(canonical_of(Path::new(&cwd)), canonical_of(&plan.working_dir));
+    assert_eq!(
+        canonical_of(Path::new(&cwd)),
+        canonical_of(&plan.working_dir)
+    );
     // The engine inherited the test's environment: no sentinel was set
     // anywhere, and a direct launch claims nothing about readiness.
     assert_eq!(sentinel, "unset");
@@ -1507,7 +1507,10 @@ fn native_launch_batch_and_cmd_wrappers() {
             .as_deref()
             .expect("the script plan resolves an interpreter");
         assert_eq!(
-            cmd.file_name().unwrap().to_string_lossy().to_ascii_lowercase(),
+            cmd.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_ascii_lowercase(),
             "cmd.exe"
         );
         assert!(cmd.is_file());
@@ -1519,7 +1522,10 @@ fn native_launch_batch_and_cmd_wrappers() {
         // its environment and the plan's working directory.
         let (cwd, sentinel) = wait_record(&record);
         assert_eq!(sentinel, "from-wrapper");
-        assert_eq!(canonical_of(Path::new(&cwd)), canonical_of(&plan.working_dir));
+        assert_eq!(
+            canonical_of(Path::new(&cwd)),
+            canonical_of(&plan.working_dir)
+        );
         // The wrapper exits cleanly once its child does.
         assert_eq!(wait_helper_exit(&mut os, &helper), HelperState::Exited(0));
     }
@@ -1563,7 +1569,11 @@ fn native_launch_powershell_respects_policy_or_skips() {
         .output()
         .ok()
         .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase());
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .to_ascii_lowercase()
+        });
     let policy = match policy {
         Some(policy) => policy,
         None => {
@@ -1584,7 +1594,10 @@ fn native_launch_powershell_respects_policy_or_skips() {
     assert_eq!(receipt.image, plan.launcher);
     let (cwd, sentinel) = wait_record(&record);
     assert_eq!(sentinel, "from-wrapper");
-    assert_eq!(canonical_of(Path::new(&cwd)), canonical_of(&plan.working_dir));
+    assert_eq!(
+        canonical_of(Path::new(&cwd)),
+        canonical_of(&plan.working_dir)
+    );
     assert_eq!(wait_helper_exit(&mut os, &helper), HelperState::Exited(0));
 }
 
@@ -1672,15 +1685,14 @@ fn native_stop_command_runs_resolved_script() {
     )
     .unwrap();
     let mut os = WindowsEngineOs;
-    let helper = os.start_stop_command(script.to_str().unwrap(), None).unwrap();
+    let helper = os
+        .start_stop_command(script.to_str().unwrap(), None)
+        .unwrap();
     // The stop command is a launcher too: the .bat runs through the
     // resolved system cmd.exe, windowless. The marker proves it ran.
     let deadline = Instant::now() + Duration::from_secs(30);
     while !marker.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "the stop script never ran"
-        );
+        assert!(Instant::now() < deadline, "the stop script never ran");
         std::thread::sleep(Duration::from_millis(100));
     }
     assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "done");
@@ -1725,7 +1737,10 @@ fn native_evidence_capture_detects_edits() {
     // file - still spelled as a batch script here - fingerprints to the
     // same identity and size; the executable only skips the content read.
     let current = capture_evidence(&plan).unwrap();
-    assert_eq!(exe_evidence.fingerprint.identity, current.fingerprint.identity);
+    assert_eq!(
+        exe_evidence.fingerprint.identity,
+        current.fingerprint.identity
+    );
     assert_eq!(exe_evidence.fingerprint.size, current.fingerprint.size);
 }
 

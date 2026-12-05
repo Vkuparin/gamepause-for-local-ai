@@ -161,9 +161,9 @@ fn check_local_drive(path: &Path) -> Result<()> {
     let drive = unsafe { GetDriveTypeW(wide.as_ptr()) };
     match drive {
         DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_RAMDISK => Ok(()),
-        DRIVE_REMOTE => bail!(
-            "Network drives are not supported; move the launcher to local storage"
-        ),
+        DRIVE_REMOTE => {
+            bail!("Network drives are not supported; move the launcher to local storage")
+        }
         DRIVE_CDROM => bail!("Optical media are not supported; move the launcher to local storage"),
         DRIVE_UNKNOWN | DRIVE_NO_ROOT_DIR => {
             bail!("The drive type could not be determined; the launcher was refused")
@@ -189,8 +189,7 @@ fn drive_root(path: &Path) -> Option<String> {
 /// comparison. Launching the app that owns the lifecycle is a misconfiguration,
 /// never an engine.
 fn refuse_gamepause_itself(launcher: &Path) -> Result<()> {
-    let exe =
-        std::env::current_exe().context("GamePause cannot determine its own executable")?;
+    let exe = std::env::current_exe().context("GamePause cannot determine its own executable")?;
     let launcher_identity = native::file_identity(&launcher.to_string_lossy())?
         .context("The launcher's file identity could not be read")?;
     let exe_identity = native::file_identity(&exe.to_string_lossy())?
@@ -209,8 +208,8 @@ fn refuse_install_folder(working_dir: &Path) -> Result<()> {
     let install = exe
         .parent()
         .context("GamePause has no install folder to compare against")?;
-    let install = std::fs::canonicalize(install)
-        .context("GamePause's install folder cannot be resolved")?;
+    let install =
+        std::fs::canonicalize(install).context("GamePause's install folder cannot be resolved")?;
     if working_dir == install {
         bail!("The working directory is GamePause's install folder; pick another one");
     }

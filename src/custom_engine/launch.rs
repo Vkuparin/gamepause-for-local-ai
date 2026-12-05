@@ -317,8 +317,8 @@ pub fn verify_evidence(stored: &LauncherEvidence, plan: &LauncherPlan) -> Result
 /// the tray; if a future toolchain ever changed its output, old evidence
 /// would merely refuse to verify, which is the safe direction.
 fn content_fingerprint(path: &Path, size: u64) -> Result<u64> {
-    let mut file =
-        std::fs::File::open(path).with_context(|| format!("The script {} could not be read", path.display()))?;
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("The script {} could not be read", path.display()))?;
     let mut buffer = vec![0u8; 1024 * 1024];
     let read = file
         .read(&mut buffer)
