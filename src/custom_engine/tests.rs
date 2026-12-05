@@ -733,7 +733,8 @@ fn launcher_dispatch_is_recorded_and_receipted() {
     let (helper, receipt) = os.start_launcher(&plan).unwrap();
     assert_eq!(receipt.pid, helper.pid());
     assert_eq!(receipt.image, plan.launcher);
-    assert_eq!(os.launched, vec![plan]);
+    assert_eq!(os.launched.len(), 1);
+    assert_eq!(os.launched[0], plan);
     let mut os = FakeOs::new();
     os.launch_engine_result = Err("Windows could not start the launcher".into());
     assert!(os.start_launcher(&plan).is_err());
