@@ -67,6 +67,7 @@ The dashboard orders LM Studio, Ollama, Hermes, then Other AI apps, and measures
 | `provider_runtime.rs` | Kind/payload routing, exact queued-work binding checks and LM/Ollama runtime bridges |
 | `ollama_contract.rs` | Bounded evidence, validated typed candidates and limited wire construction |
 | `process_session.rs` | Generic process provider: stop/relaunch adapter, per-user sealed start commands and Win32 process control |
+| `custom_engine.rs` | Custom inference engines: typed profile, pure structural validation and preset templates; routing, runtime and UI arrive with later tickets |
 | `ollama_expiry.rs` | Frozen-remaining and legacy absolute-deadline policies, persisted evidence validation and expiry outcomes |
 | `ollama_session.rs` | Typed coordinator adapter and bounded loopback HTTP; absent-service capture |
 | `engine.rs` | Session state machine, journal, grace period, retries and interruption |
@@ -92,6 +93,7 @@ The larger modules are a root file plus private children in a directory of the s
 | `lmstudio.rs` (`Backend` contract, `LMStudio` client) | `command`, `websocket`, `snapshot`, `identity`, `loadout`, `diagnostics` |
 | `discovery.rs` (`Game`, `Discovery` refresh and retained inventories) | `launchers`, `metadata`, `registry`, `paths` |
 | `process_session.rs` (snapshot and adapter) | `native` (Win32 process control), `sealing` (DPAPI) |
+| `custom_engine.rs` (profile facade and re-exports) | `config` (profile types and validators), `presets` (pure templates) |
 | `tray.rs` (window callback, menu session, timer) | `icons`, `notifications`, `shell` |
 
 Unit tests of the larger modules live in `<module>/tests.rs` and keep their `module::tests::name` paths. Subprocess fixtures are invoked by exact name (`lmstudio::tests::command_descendant_fixture`, `lmstudio::tests::command_output_fixture`, `ownership::tests::child_claim_fixture`), so keep them directly in that file. `engine` and `diagnostics` tests borrow `ollama_session::tests::http_server`.

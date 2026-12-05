@@ -3,6 +3,7 @@ pub mod commands;
 pub mod config;
 pub mod control;
 pub mod coordinator;
+pub mod custom_engine;
 pub mod dashboard;
 mod dashboard_theme;
 mod detection_worker;
