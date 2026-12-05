@@ -7,6 +7,7 @@
 //! UI arrive with later tickets; the boundary itself is injectable and
 //! fully exercised against stand-ins in tests.
 mod config;
+mod launch;
 mod native;
 mod presets;
 mod target;
@@ -14,7 +15,12 @@ mod target;
 pub use config::{
     BusyProbe, CustomProfile, Endpoint, Launcher, Preset, ProbeValue, ReadyProbe, StopMethod,
 };
-pub use native::WindowsEngineOs;
+pub use launch::{
+    FileFingerprint, LaunchReceipt, LauncherEvidence, LauncherKind, LauncherPlan, build_command,
+    capture_evidence, check_path, check_working_dir, default_working_dir, launcher_kind,
+    verify_evidence,
+};
+pub use native::{WindowsEngineOs, resolve_plan};
 pub use presets::PresetTemplate;
 pub use target::{
     Candidate, Captured, Confirmation, EngineOs, Helper, HelperState, Observation, StopResult,

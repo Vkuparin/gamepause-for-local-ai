@@ -587,54 +587,62 @@ pub fn listener_owners(port: u16) -> Result<Vec<u32>> {
     Ok(owners)
 }
 
-/// Start a user-configured stop command (a .cmd/.bat run through cmd.exe)
-/// and keep the helper process alive so its exit status can be read later.
-/// This is dispatch only: the caller confirms the engine's absence with a
-/// separate bounded check, because a successful start is never a stop.
-/// The returned process handle is owned by the caller, who must close it.
-pub fn start_helper(path: &str, working_dir: Option<&str>) -> Result<(u32, u64, HANDLE)> {
-    if path.contains('"') {
-        bail!("The stop command path contains a quote character");
-    }
-    let mut command_line = crate::wide(&format!("cmd.exe /c \"{path}\""));
-    // Relative references inside the script resolve against the script's
-    // own directory unless the profile gives another working directory.
-    let directory = match working_dir {
-        Some(dir) => Some(dir.to_string()),
-        None => std::path::Path::new(path)
-            .parent()
-            .map(|parent| parent.to_string_lossy().into_owned()),
-    };
-    let directory = directory.map(|dir| crate::wide(&dir));
+/// Start one resolved launcher plan as a real process. `windowless`
+/// selects the stop-command behaviour (no console at all); engine
+/// launches get a fresh console, minimised and without taking focus,
+/// consistent with the legacy launch UX. This is dispatch only: success
+/// proves the launcher process was created, never that an engine became
+/// ready, and never that a retry is safe. The thread handle is closed
+/// here; the process handle is returned and owned by the caller, who must
+/// close it. No handle leaks on any failure path.
+pub fn start_launcher(
+    application: &std::path::Path,
+    command_line: &str,
+    working_dir: &std::path::Path,
+    windowless: bool,
+) -> Result<(u32, u64, HANDLE)> {
+    let mut app = crate::wide(&application.to_string_lossy());
+    let mut command = crate::wide(command_line);
+    let directory = crate::wide(&working_dir.to_string_lossy());
     let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
     startup.cb = size_of::<STARTUPINFOW>() as u32;
+    if !windowless {
+        // Come back minimised and without taking focus from the user.
+        startup.dwFlags = STARTF_USESHOWWINDOW;
+        startup.wShowWindow = SW_SHOWMINNOACTIVE as u16;
+    }
     let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     if unsafe {
         CreateProcessW(
-            std::ptr::null(),
-            command_line.as_mut_ptr(),
+            app.as_mut_ptr(),
+            command.as_mut_ptr(),
             std::ptr::null(),
             std::ptr::null(),
             0,
-            CREATE_NO_WINDOW,
+            if windowless {
+                CREATE_NO_WINDOW
+            } else {
+                CREATE_NEW_CONSOLE
+            },
             std::ptr::null(),
-            directory
-                .as_ref()
-                .map_or(std::ptr::null(), |dir| dir.as_ptr()),
+            directory.as_ptr(),
             &startup,
             &mut process,
         )
     } == 0
     {
-        return Err(std::io::Error::last_os_error())
-            .context("Windows could not start the stop command");
+        return Err(std::io::Error::last_os_error()).context(if windowless {
+            "Windows could not start the stop command"
+        } else {
+            "Windows could not start the launcher"
+        });
     }
     unsafe { CloseHandle(process.hThread) };
     let created = match created_at(&Handle(process.hProcess)) {
         Ok(created) => created,
         Err(error) => {
             unsafe { CloseHandle(process.hProcess) };
-            return Err(error).context("The stop command started but its identity is unknown");
+            return Err(error).context("The launcher started but its identity is unknown");
         }
     };
     Ok((process.dwProcessId, created, process.hProcess))

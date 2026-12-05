@@ -1,11 +1,17 @@
 //! Profile validation, preset and process-boundary tests. The mock
 //! boundary tests are pure: nothing here touches the filesystem, network or
-//! DPAPI. The fixture tests at the bottom spawn real stand-in processes and
-//! are #[ignore]d; run them explicitly with `cargo test -- --ignored`.
+//! DPAPI. The launcher replay tests are split the same way: pure
+//! construction and validation tests run everywhere, while the fixture
+//! tests spawn real stand-in processes or touch real files and are
+//! #[ignore]d; run them explicitly with `cargo test -- --ignored`.
 
 use super::config::{
     BusyProbe, CustomProfile, DEFAULT_STARTUP_TIMEOUT_SECS, DEFAULT_STOP_TIMEOUT_SECS, Endpoint,
     Launcher, Preset, ProbeValue, ReadyProbe, StopMethod,
+};
+use super::launch::{
+    LaunchReceipt, LauncherKind, LauncherPlan, build_command, capture_evidence, check_path,
+    check_working_dir, default_working_dir, launcher_kind, verify_evidence,
 };
 use super::presets::PresetTemplate;
 use serde_json::json;
@@ -535,13 +541,211 @@ fn preset_templates_are_pure_and_incomplete() {
     }
 }
 
+// --- Launcher replay (ticket 03) ------------------------------------------
+// Pure construction and validation tests. Expected command shapes are
+// asserted here exactly; real files and processes prove behaviour in the
+// fixture tests at the bottom.
+
+#[test]
+fn launcher_kind_follows_the_extension() {
+    assert_eq!(
+        launcher_kind(r"C:\AI\engine.exe").unwrap(),
+        LauncherKind::Executable
+    );
+    assert_eq!(
+        launcher_kind(r"C:\AI\start.BAT").unwrap(),
+        LauncherKind::Batch
+    );
+    assert_eq!(
+        launcher_kind(r"C:\AI\start.cmd").unwrap(),
+        LauncherKind::CommandScript
+    );
+    assert_eq!(
+        launcher_kind(r"C:\AI\start.PS1").unwrap(),
+        LauncherKind::PowerShellScript
+    );
+    for bad in [
+        "",
+        r"C:\AI\engine",
+        r"C:\AI\engine.sh",
+        r"C:\AI\engine.vbs",
+        r"C:\AI\engine.",
+        "no_extension_here",
+    ] {
+        assert!(launcher_kind(bad).is_err(), "{bad:?} must be refused");
+    }
+    // Only interpreter kinds get the stricter path rules.
+    assert!(!LauncherKind::Executable.is_script());
+    assert!(LauncherKind::Batch.is_script());
+    assert!(LauncherKind::CommandScript.is_script());
+    assert!(LauncherKind::PowerShellScript.is_script());
+}
+
+#[test]
+fn script_paths_reject_shell_metacharacters() {
+    // cmd.exe and PowerShell would interpret these inside a script path;
+    // GamePause refuses rather than promises arbitrary escaping.
+    for ch in ['%', '!', '^', '&', '|', '<', '>'] {
+        let path = format!(r"C:\AI\{ch}dir\start.bat");
+        assert!(
+            check_path(&path, true).is_err(),
+            "{ch:?} must be refused in script paths"
+        );
+    }
+    // Quotes, line breaks and NULs break every code path, executables too.
+    for ch in ['"', '\r', '\n', '\0'] {
+        let bat = format!(r"C:\AI\{ch}dir\start.bat");
+        let exe = format!(r"C:\AI\{ch}dir\engine.exe");
+        assert!(check_path(&bat, true).is_err());
+        assert!(check_path(&exe, false).is_err());
+    }
+    // Spaces, parentheses and Unicode are fine everywhere.
+    check_path(r"C:\AI stuff\élny\start script (v2).bat", true).unwrap();
+    check_path(r"C:\AI stuff\élny\engine.exe", false).unwrap();
+}
+
+#[test]
+fn launcher_paths_must_be_absolute_and_local() {
+    for script in [true, false] {
+        // Relative and drive-relative references are refused.
+        assert!(check_path(r"relative\start.bat", script).is_err());
+        assert!(check_path(r"C:engine.exe", script).is_err());
+        // Device and UNC paths are refused.
+        assert!(check_path(r"\\server\share\start.bat", script).is_err());
+        assert!(check_path(r"\\?\C:\AI\start.bat", script).is_err());
+        // The empty path is refused.
+        assert!(check_path("", script).is_err());
+    }
+}
+
+#[test]
+fn build_command_shapes_are_exact() {
+    // Direct executable: explicit application, quoted argv[0], no shell.
+    let exe = LauncherPlan {
+        kind: LauncherKind::Executable,
+        launcher: r"C:\AI\engine\engine.exe".into(),
+        working_dir: r"C:\AI\engine".into(),
+        interpreter: None,
+    };
+    let (application, command) = build_command(&exe).unwrap();
+    assert_eq!(application, Path::new(r"C:\AI\engine\engine.exe"));
+    assert_eq!(command, r#""C:\AI\engine\engine.exe""#);
+
+    // Batch and cmd: the system cmd.exe with /D /V:OFF /S /C and the
+    // doubled-quoted absolute script path. The shape is exact by
+    // construction; nothing here is logged or sealed.
+    let bat = LauncherPlan {
+        kind: LauncherKind::Batch,
+        launcher: r"C:\AI\engine\start.bat".into(),
+        working_dir: r"C:\AI\engine".into(),
+        interpreter: Some(r"C:\Windows\System32\cmd.exe".into()),
+    };
+    let (application, command) = build_command(&bat).unwrap();
+    assert_eq!(application, Path::new(r"C:\Windows\System32\cmd.exe"));
+    assert_eq!(
+        command,
+        r#""C:\Windows\System32\cmd.exe" /D /V:OFF /S /C ""C:\AI\engine\start.bat""#
+    );
+
+    // PowerShell: trusted system location, -NoProfile -File, quoted path.
+    // No execution-policy override ever appears.
+    let ps1 = LauncherPlan {
+        kind: LauncherKind::PowerShellScript,
+        launcher: r"C:\AI\engine\start.ps1".into(),
+        working_dir: r"C:\AI\engine".into(),
+        interpreter: Some(
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".into(),
+        ),
+    };
+    let (application, command) = build_command(&ps1).unwrap();
+    assert_eq!(
+        application,
+        Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+    );
+    assert_eq!(
+        command,
+        r#""C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -File "C:\AI\engine\start.ps1""#
+    );
+}
+
+#[test]
+fn script_launches_require_a_resolved_interpreter() {
+    // A script kind without its resolved system interpreter is refused,
+    // never silently run through a PATH search or an implicit shell.
+    let bat = LauncherPlan {
+        kind: LauncherKind::Batch,
+        launcher: r"C:\AI\engine\start.bat".into(),
+        working_dir: r"C:\AI\engine".into(),
+        interpreter: None,
+    };
+    assert!(build_command(&bat).is_err());
+    let ps1 = LauncherPlan {
+        kind: LauncherKind::PowerShellScript,
+        launcher: r"C:\AI\engine\start.ps1".into(),
+        working_dir: r"C:\AI\engine".into(),
+        interpreter: None,
+    };
+    assert!(build_command(&ps1).is_err());
+}
+
+#[test]
+fn the_launcher_schema_has_no_arguments_field() {
+    // v1 replays launchers without arguments; an arguments field would be
+    // a schema the code cannot honour, so serde refuses it outright.
+    for json in [
+        r#"{"path": "C:\\AI\\start.bat", "args": ["--fast"]}"#,
+        r#"{"path": "C:\\AI\\start.bat", "argument": "--fast"}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<Launcher>(json).is_err(),
+            "an arguments field must be refused: {json}"
+        );
+    }
+    serde_json::from_str::<Launcher>(r#"{"path": "C:\\AI\\start.bat"}"#).unwrap();
+}
+
+#[test]
+fn the_receipt_carries_identity_only() {
+    let receipt = LaunchReceipt {
+        pid: 4242,
+        created_at: 1,
+        image: r"C:\AI\engine\engine.exe".into(),
+    };
+    let debug = format!("{receipt:?}");
+    assert!(debug.contains("engine.exe"));
+    // No command text, arguments or environment can appear: the struct
+    // simply does not carry them.
+    assert!(!debug.contains("--"));
+}
+
+#[test]
+fn launcher_dispatch_is_recorded_and_receipted() {
+    // The seam contract: dispatch records the exact plan and returns a
+    // receipt proving creation only. A failing dispatch is an error, never
+    // a silent success.
+    let plan = LauncherPlan {
+        kind: LauncherKind::Executable,
+        launcher: r"C:\AI\engine\engine.exe".into(),
+        working_dir: r"C:\AI\engine".into(),
+        interpreter: None,
+    };
+    let mut os = FakeOs::new();
+    let (helper, receipt) = os.start_launcher(&plan).unwrap();
+    assert_eq!(os.launched, vec![plan]);
+    assert_eq!(receipt.pid, helper.pid());
+    assert_eq!(receipt.image, plan.launcher);
+    let mut os = FakeOs::new();
+    os.launch_engine_result = Err("Windows could not start the launcher".into());
+    assert!(os.start_launcher(&plan).is_err());
+}
+
 // --- Process boundary ------------------------------------------------------
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::native::WindowsEngineOs;
+use super::native::{WindowsEngineOs, resolve_plan};
 use super::target::{
     Candidate, Captured, Confirmation, EngineOs, Helper, HelperState, Observation, StopResult,
     capture_target, classify, confirm_gone, confirm_stop, same_instance, stop_target,
@@ -562,6 +766,8 @@ struct FakeOs {
     terminated: Vec<(u32, Option<Launch>)>,
     terminate_result: Result<(), String>,
     alive_result: Result<bool, String>,
+    launched: Vec<LauncherPlan>,
+    launch_engine_result: Result<(), String>,
 }
 
 impl FakeOs {
@@ -580,6 +786,8 @@ impl FakeOs {
             terminated: Vec::new(),
             terminate_result: Ok(()),
             alive_result: Ok(false),
+            launched: Vec::new(),
+            launch_engine_result: Ok(()),
         }
     }
 }
@@ -611,6 +819,18 @@ impl EngineOs for FakeOs {
             .push((path.to_string(), working_dir.map(String::from)));
         self.start_result.clone().map_err(anyhow::Error::msg)?;
         Ok(Helper::new(4242, 1, std::ptr::null_mut()))
+    }
+    fn start_launcher(&mut self, plan: &LauncherPlan) -> anyhow::Result<(Helper, LaunchReceipt)> {
+        self.launched.push(plan.clone());
+        self.launch_engine_result.clone().map_err(anyhow::Error::msg)?;
+        Ok((
+            Helper::new(4343, 2, std::ptr::null_mut()),
+            LaunchReceipt {
+                pid: 4343,
+                created_at: 2,
+                image: plan.launcher.clone(),
+            },
+        ))
     }
     fn helper_exited(&mut self, _helper: &Helper) -> anyhow::Result<HelperState> {
         self.helper_result.clone().map_err(anyhow::Error::msg)
@@ -1143,4 +1363,384 @@ fn native_hardlinked_instances_are_ambiguous() {
     assert!(os.alive(found_b).unwrap());
     std::fs::write(&abort_a, "").unwrap();
     std::fs::write(&abort_b, "").unwrap();
+}
+
+// --- Launcher replay fixtures (ticket 03) ----------------------------------
+// These start real stand-in processes and touch real files. The stand-in
+// engine is compiled with the repo's own rustc: it records its working
+// directory and the GP_FIXTURE_SENTINEL environment variable, then exits.
+// Wrapper scripts prove the resolved command lines actually run, and the
+// receipt proves creation only - never readiness.
+
+/// Compile a tiny stand-in engine that records its working directory and
+/// the GP_FIXTURE_SENTINEL environment variable into `record`, then exits.
+fn compile_fixture_engine(fixture: &FixtureDir, name: &str, record: &Path) -> PathBuf {
+    let source = fixture.0.join("fixture-engine.rs");
+    std::fs::write(
+        &source,
+        format!(
+            "fn main() {{\n\
+             \x20   let dir = std::path::Path::new({record:?});\n\
+             \x20   let _ = std::fs::create_dir_all(dir);\n\
+             \x20   let sentinel = std::env::var(\"GP_FIXTURE_SENTINEL\").unwrap_or_else(|_| \"unset\".into());\n\
+             \x20   let cwd = std::env::current_dir().unwrap_or_default();\n\
+             \x20   let _ = std::fs::write(dir.join(\"cwd.txt\"), cwd.to_string_lossy().as_bytes());\n\
+             \x20   let _ = std::fs::write(dir.join(\"sentinel.txt\"), sentinel.as_bytes());\n\
+             }}\n"
+        ),
+    )
+    .unwrap();
+    let exe = fixture.0.join(name);
+    let output = Command::new("rustc")
+        .args([
+            "--edition",
+            "2021",
+            source.to_str().unwrap(),
+            "-o",
+            exe.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("rustc could not be started; the Rust toolchain is required");
+    assert!(
+        output.status.success(),
+        "the fixture engine could not be compiled: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    exe
+}
+
+/// Poll for the fixture engine's record. The engine writes the working
+/// directory first and the sentinel second, so a readable sentinel proves
+/// both records are complete.
+fn wait_record(record: &Path) -> (String, String) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let (Ok(sentinel), Ok(cwd)) = (
+            std::fs::read_to_string(record.join("sentinel.txt")),
+            std::fs::read_to_string(record.join("cwd.txt")),
+        ) {
+            return (cwd, sentinel);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the fixture engine never recorded its launch"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Poll until the started helper leaves the running state, bounded; a
+/// dispatch that never settles is a test failure, not a hang.
+fn wait_helper_exit(os: &mut WindowsEngineOs, helper: &Helper) -> HelperState {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let state = os.helper_exited(helper).unwrap();
+        if !matches!(state, HelperState::Running) {
+            return state;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the helper process never exited"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Canonical spelling for case- and spelling-insensitive comparison.
+fn canonical_of(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[test]
+#[ignore = "starts real launcher processes"]
+fn native_launch_direct_executable_records_cwd_and_receipt() {
+    let dir = FixtureDir::new("launch exe (quoted argv)");
+    let record = dir.0.join("record");
+    let engine = compile_fixture_engine(&dir, "engine.exe", &record);
+    let plan = resolve_plan(engine.to_str().unwrap(), None).unwrap();
+    assert_eq!(plan.kind, LauncherKind::Executable);
+    assert!(plan.interpreter.is_none());
+    // The default working directory is the launcher's own parent, never
+    // GamePause's install folder.
+    assert_eq!(canonical_of(&plan.working_dir), canonical_of(&dir.0));
+    let mut os = WindowsEngineOs;
+    let (helper, receipt) = os.start_launcher(&plan).unwrap();
+    // The receipt proves creation with identity only.
+    assert_eq!(receipt.pid, helper.pid());
+    assert_eq!(receipt.image, plan.launcher);
+    let (cwd, sentinel) = wait_record(&record);
+    assert_eq!(canonical_of(Path::new(&cwd)), canonical_of(&plan.working_dir));
+    // The engine inherited the test's environment: no sentinel was set
+    // anywhere, and a direct launch claims nothing about readiness.
+    assert_eq!(sentinel, "unset");
+    assert_eq!(wait_helper_exit(&mut os, &helper), HelperState::Exited(0));
+}
+
+#[test]
+#[ignore = "starts real launcher processes"]
+fn native_launch_batch_and_cmd_wrappers() {
+    // Paths with spaces and parentheses: the quoting must survive cmd.
+    for (label, ext, kind) in [
+        ("launch bat (spaces)", "bat", LauncherKind::Batch),
+        ("launch cmd (parens)", "cmd", LauncherKind::CommandScript),
+    ] {
+        let dir = FixtureDir::new(label);
+        let record = dir.0.join("record");
+        let engine = compile_fixture_engine(&dir, "engine.exe", &record);
+        let script = dir.0.join(format!("start.{ext}"));
+        std::fs::write(
+            &script,
+            format!(
+                "@echo off\r\nset GP_FIXTURE_SENTINEL=from-wrapper\r\n\"{}\"\r\n",
+                engine.display()
+            ),
+        )
+        .unwrap();
+        let plan = resolve_plan(script.to_str().unwrap(), None).unwrap();
+        assert_eq!(plan.kind, kind);
+        // The interpreter is the system cmd.exe, never a PATH search.
+        let cmd = plan
+            .interpreter
+            .as_deref()
+            .expect("the script plan resolves an interpreter");
+        assert_eq!(
+            cmd.file_name().unwrap().to_string_lossy().to_ascii_lowercase(),
+            "cmd.exe"
+        );
+        assert!(cmd.is_file());
+        let mut os = WindowsEngineOs;
+        let (helper, receipt) = os.start_launcher(&plan).unwrap();
+        assert_eq!(receipt.pid, helper.pid());
+        assert_eq!(receipt.image, plan.launcher);
+        // The wrapper really ran: the engine started from it, inherited
+        // its environment and the plan's working directory.
+        let (cwd, sentinel) = wait_record(&record);
+        assert_eq!(sentinel, "from-wrapper");
+        assert_eq!(canonical_of(Path::new(&cwd)), canonical_of(&plan.working_dir));
+        // The wrapper exits cleanly once its child does.
+        assert_eq!(wait_helper_exit(&mut os, &helper), HelperState::Exited(0));
+    }
+}
+
+#[test]
+#[ignore = "starts real launcher processes"]
+fn native_launch_powershell_respects_policy_or_skips() {
+    let dir = FixtureDir::new("launch ps1 (policy)");
+    let record = dir.0.join("record");
+    let engine = compile_fixture_engine(&dir, "engine.exe", &record);
+    let script = dir.0.join("start.ps1");
+    std::fs::write(
+        &script,
+        format!(
+            "$env:GP_FIXTURE_SENTINEL = 'from-wrapper'\r\n& '{}'\r\n",
+            engine.display()
+        ),
+    )
+    .unwrap();
+    // Resolve first: this also resolves the trusted system PowerShell.
+    let plan = match resolve_plan(script.to_str().unwrap(), None) {
+        Ok(plan) => plan,
+        Err(error) => {
+            eprintln!("powershell fixture skipped: {error}");
+            return;
+        }
+    };
+    assert_eq!(plan.kind, LauncherKind::PowerShellScript);
+    let powershell = plan
+        .interpreter
+        .as_deref()
+        .expect("the script plan resolves an interpreter");
+    // Probe the effective execution policy read-only. GamePause never
+    // overrides it: a policy that blocks unsigned scripts skips the
+    // fixture instead of being bypassed.
+    let policy = Command::new(powershell)
+        .args(["-NoProfile", "-Command", "(Get-ExecutionPolicy).ToString()"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase());
+    let policy = match policy {
+        Some(policy) => policy,
+        None => {
+            eprintln!("powershell fixture skipped: the policy could not be probed; not bypassed");
+            return;
+        }
+    };
+    if !matches!(policy.as_str(), "remotesigned" | "unrestricted" | "bypass") {
+        eprintln!(
+            "powershell fixture skipped: execution policy {policy} blocks unsigned \
+             -File scripts; not bypassed"
+        );
+        return;
+    }
+    let mut os = WindowsEngineOs;
+    let (helper, receipt) = os.start_launcher(&plan).unwrap();
+    assert_eq!(receipt.pid, helper.pid());
+    assert_eq!(receipt.image, plan.launcher);
+    let (cwd, sentinel) = wait_record(&record);
+    assert_eq!(sentinel, "from-wrapper");
+    assert_eq!(canonical_of(Path::new(&cwd)), canonical_of(&plan.working_dir));
+    assert_eq!(wait_helper_exit(&mut os, &helper), HelperState::Exited(0));
+}
+
+#[test]
+#[ignore = "resolves launcher paths against the real filesystem"]
+fn native_launch_missing_file_refuses() {
+    let dir = FixtureDir::new("launch missing");
+    let record = dir.0.join("record");
+    let missing = dir.0.join("gone.bat");
+    let error = resolve_plan(missing.to_str().unwrap(), None).unwrap_err();
+    assert!(
+        error.to_string().contains("does not exist"),
+        "unexpected error: {error}"
+    );
+    // Nothing ran: no record was written.
+    assert!(!record.exists());
+}
+
+#[test]
+#[ignore = "starts real launcher processes"]
+fn native_launch_wrapper_error_does_not_hide_child() {
+    let dir = FixtureDir::new("launch wrapper error");
+    let record = dir.0.join("record");
+    let engine = compile_fixture_engine(&dir, "engine.exe", &record);
+    let script = dir.0.join("start.bat");
+    std::fs::write(
+        &script,
+        format!(
+            "@echo off\r\nset GP_FIXTURE_SENTINEL=from-wrapper\r\n\"{}\"\r\nexit /b 3\r\n",
+            engine.display()
+        ),
+    )
+    .unwrap();
+    let plan = resolve_plan(script.to_str().unwrap(), None).unwrap();
+    let mut os = WindowsEngineOs;
+    let (helper, _receipt) = os.start_launcher(&plan).unwrap();
+    // The child still ran and recorded, even though the wrapper exited
+    // with an error: a failed wrapper is not proof that no child started.
+    let (_cwd, sentinel) = wait_record(&record);
+    assert_eq!(sentinel, "from-wrapper");
+    assert_eq!(wait_helper_exit(&mut os, &helper), HelperState::Exited(3));
+}
+
+#[test]
+#[ignore = "starts real launcher processes"]
+fn native_launch_stubborn_wrapper_stays_running() {
+    let dir = FixtureDir::new("launch stubborn wrapper");
+    let record = dir.0.join("record");
+    let engine = compile_fixture_engine(&dir, "engine.exe", &record);
+    let script = dir.0.join("start.bat");
+    // ping holds the wrapper for ~2 seconds; right after dispatch the
+    // helper must still be observably running, and no second launch is
+    // ever issued for a known still-running wrapper.
+    std::fs::write(
+        &script,
+        format!(
+            "@echo off\r\nping -n 3 127.0.0.1 >nul\r\nset GP_FIXTURE_SENTINEL=from-wrapper\r\n\"{}\"\r\n",
+            engine.display()
+        ),
+    )
+    .unwrap();
+    let plan = resolve_plan(script.to_str().unwrap(), None).unwrap();
+    let mut os = WindowsEngineOs;
+    let (helper, _receipt) = os.start_launcher(&plan).unwrap();
+    assert_eq!(
+        os.helper_exited(&helper).unwrap(),
+        HelperState::Running,
+        "a known still-running wrapper must stay observable"
+    );
+    // The child still starts from the wrapper once it gets there.
+    let (_cwd, sentinel) = wait_record(&record);
+    assert_eq!(sentinel, "from-wrapper");
+    assert_eq!(wait_helper_exit(&mut os, &helper), HelperState::Exited(0));
+}
+
+#[test]
+#[ignore = "starts real launcher processes"]
+fn native_stop_command_runs_resolved_script() {
+    let dir = FixtureDir::new("stop script");
+    let marker = dir.0.join("stop-ran.txt");
+    let script = dir.0.join("stop.bat");
+    std::fs::write(
+        &script,
+        format!("@echo off\r\necho done > \"{}\"\r\n", marker.display()),
+    )
+    .unwrap();
+    let mut os = WindowsEngineOs;
+    let helper = os.start_stop_command(script.to_str().unwrap(), None).unwrap();
+    // The stop command is a launcher too: the .bat runs through the
+    // resolved system cmd.exe, windowless. The marker proves it ran.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !marker.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the stop script never ran"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "done");
+    assert_eq!(wait_helper_exit(&mut os, &helper), HelperState::Exited(0));
+}
+
+#[test]
+#[ignore = "touches the filesystem"]
+fn native_evidence_capture_detects_edits() {
+    let dir = FixtureDir::new("evidence");
+    let script = dir.0.join("start.bat");
+    std::fs::write(&script, "@echo off\r\necho first\r\n").unwrap();
+    let plan = LauncherPlan {
+        kind: LauncherKind::Batch,
+        launcher: canonical_of(&script),
+        working_dir: canonical_of(&dir.0),
+        interpreter: None,
+    };
+    let evidence = capture_evidence(&plan).unwrap();
+    // Read-only capture: the script is untouched afterwards.
+    assert_eq!(
+        std::fs::read_to_string(&script).unwrap(),
+        "@echo off\r\necho first\r\n"
+    );
+    verify_evidence(&evidence, &plan).unwrap();
+    // An intentional edit while recovery is pending must refuse replay.
+    std::fs::write(&script, "@echo off\r\necho edited\r\n").unwrap();
+    assert!(verify_evidence(&evidence, &plan).is_err());
+    // A replacement file is refused too, even at the same path.
+    std::fs::remove_file(&script).unwrap();
+    std::fs::write(&script, "@echo off\r\necho third\r\n").unwrap();
+    assert!(verify_evidence(&evidence, &plan).is_err());
+    // Executables are fingerprinted by identity and metadata only: no
+    // content read, but the same file identity.
+    let exe_plan = LauncherPlan {
+        kind: LauncherKind::Executable,
+        ..plan.clone()
+    };
+    let exe_evidence = capture_evidence(&exe_plan).unwrap();
+    assert!(exe_evidence.fingerprint.content.is_none());
+    assert_eq!(
+        exe_evidence.fingerprint.identity,
+        evidence.fingerprint.identity
+    );
+}
+
+#[test]
+#[ignore = "touches the filesystem"]
+fn native_working_dir_rules() {
+    let dir = FixtureDir::new("workdir");
+    // An existing absolute local directory passes.
+    check_working_dir(dir.0.to_str().unwrap()).unwrap();
+    // A missing directory is refused.
+    assert!(check_working_dir(dir.0.join("gone").to_str().unwrap()).is_err());
+    // Relative and UNC references never do.
+    assert!(check_working_dir(r"relative\dir").is_err());
+    assert!(check_working_dir(r"\\server\share\dir").is_err());
+    // The default working directory is the launcher's own parent, never
+    // GamePause's install folder; a path without a parent is refused.
+    assert_eq!(
+        default_working_dir(Path::new(r"C:\AI\sub\run.bat")).unwrap(),
+        PathBuf::from(r"C:\AI\sub")
+    );
+    assert!(default_working_dir(Path::new("C:\\")).is_err());
 }

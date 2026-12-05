@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 
 use super::config::{CustomProfile, StopMethod};
+use super::launch::{LaunchReceipt, LauncherPlan};
 use crate::process_session::{Found, Launch};
 
 /// What the engine executable path currently resolves to, decided without
@@ -129,6 +130,12 @@ pub trait EngineOs {
     fn terminate(&mut self, found: &Found, expected: Option<&Launch>) -> Result<()>;
     /// Start a stop command and return its receipt.
     fn start_stop_command(&mut self, path: &str, working_dir: Option<&str>) -> Result<Helper>;
+    /// Start one resolved launcher plan as a new engine process and return
+    /// its helper plus a sanitized receipt. Dispatch only: the receipt
+    /// proves the launcher was created, never that the engine became ready
+    /// and never that a retry is safe. The matching engine identity must
+    /// be observed before success is claimed.
+    fn start_launcher(&mut self, plan: &LauncherPlan) -> Result<(Helper, LaunchReceipt)>;
     /// Exit status of a started stop command.
     fn helper_exited(&mut self, helper: &Helper) -> Result<HelperState>;
     /// Process ids listening on a local port right now.
