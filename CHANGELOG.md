@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.6.2 - 2026-12-05
+
+- LM Studio detection now tolerates non-JSON text around the `lms` CLI JSON output. A warning line, update notice, ANSI colour code or blank line before the payload used to fail the strict parse and hard-fail detection and pausing with a bare error like `expected value at line 2 column 1` (issue #4). The first complete JSON value is now recovered from noisy output; clean output parses exactly as before, and output holding no JSON at all now reports a short self-describing excerpt instead of a cryptic parse position. The original report could not be reproduced on LM Studio 0.4.30, so upgrading LM Studio remains the first step when detection fails.
+
+Validated with unit tests covering noisy, decoy-brace, trailing-text and empty `lms` output plus the full quality gates. The LM Studio 0.4.29 build from the report was not available for a live retest. Settings and recovery formats are unchanged.
+
 ## 2.6.1 - 2026-10-18
 
 - Fix manual pause when Hermes's messaging gateway owns its managed router. Keep native runtime-only control when available; otherwise securely capture the verified gateway's restart details, close it for the pause, and reopen it after restoring the runtime and models. Each stop/start has a separate recovery checkpoint. Keep Hermes Desktop open for native runtime control. Closing the gateway suspends messaging and background tasks until it returns.

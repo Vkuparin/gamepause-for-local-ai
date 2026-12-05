@@ -1,5 +1,18 @@
 # Validation
 
+## v2.6.2 LM Studio CLI output tolerance - 2026-12-05
+
+Issue #4 reported pausing failing with `expected value at line 2 column 1` on LM Studio 0.4.29 (build 2): the `lms` CLI wrote non-JSON text around its payload and the strict parse hard-failed detection. The original report could not be reproduced on LM Studio 0.4.30, where upgrading is the first recommendation. The tolerant parser keeps the strict path for clean output and otherwise recovers the first complete JSON value, so a warning line, update notice, ANSI colour code or blank line before the payload no longer breaks detection and pausing. Decoy braces inside warning text cannot mask the real payload, and output holding no JSON at all yields a capped, control-free excerpt instead of a bare parse position.
+
+| Command | Result |
+|---|---|
+| `cargo test --locked` | 355 library and 10 CLI tests passed; 6 interactive/child fixtures ignored |
+| `cargo fmt --check` | Passed |
+| `cargo clippy --locked --all-targets -- -D warnings` | Passed |
+| `git diff --check` | Passed |
+
+The new parser is covered by unit tests for noisy, decoy-brace, trailing-text and empty `lms` output. The LM Studio 0.4.29 build from the report was not available for a live retest, so the noisy-output scenario is fixture-verified only. Settings (version 5) and the recovery envelope (version 3) are unchanged.
+
 ## v2.6.1 Hermes gateway and settings fixes - 2026-10-18
 
 The installed log confirmed manual pause failed because the managed router's owner was the messaging gateway rather than the Desktop HTTP backend. The patched read-only Doctor, using a private Hermes-only configuration, verified the current default-profile gateway identity, supported readable restart details and native Desktop control. It reported `gateway_restart_required=true` and `native_control=true`. Those diagnostics did not mutate providers. The owner then authorized the live cycle described below.
