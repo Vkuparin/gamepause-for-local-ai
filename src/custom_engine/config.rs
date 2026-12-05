@@ -328,7 +328,7 @@ fn validate_local_path(value: &str, field: &str, extensions: Option<&[&str]>) ->
         };
         if !extensions
             .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(extension))
+            .any(|allowed| allowed.trim_start_matches('.').eq_ignore_ascii_case(extension))
         {
             bail!("{field} must use one of the supported extensions");
         }
