@@ -1163,8 +1163,9 @@ fn fixture_child() {
     }
 }
 
-/// A temporary directory holding copies of the test binary as stand-in
-/// engine executables, removed on drop.
+/// A temporary directory for fixture artifacts, removed on drop. The
+/// process-boundary fixtures copy the test binary into it as stand-in
+/// engines; the launcher fixtures compile their own tiny engine there.
 struct FixtureDir(PathBuf);
 
 impl FixtureDir {
