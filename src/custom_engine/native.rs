@@ -11,10 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use windows_sys::Win32::{
-    Storage::FileSystem::{
-        DRIVE_CDROM, DRIVE_FIXED, DRIVE_NO_ROOT_DIR, DRIVE_RAMDISK, DRIVE_REMOVABLE, DRIVE_REMOTE,
-        DRIVE_UNKNOWN, GetDriveTypeW,
-    },
+    Storage::FileSystem::GetDriveTypeW,
     System::SystemInformation::{GetSystemDirectoryW, GetSystemWindowsDirectoryW},
 };
 
@@ -142,6 +139,17 @@ pub fn resolve_plan(launcher: &str, working_dir: Option<&str>) -> Result<Launche
         interpreter,
     })
 }
+
+/// `GetDriveTypeW` return values. windows-sys does not export these
+/// constants, so the documented Win32 numbers are declared here, matching
+/// the existing pattern in `discovery::paths`.
+const DRIVE_UNKNOWN: u32 = 0;
+const DRIVE_NO_ROOT_DIR: u32 = 1;
+const DRIVE_REMOVABLE: u32 = 2;
+const DRIVE_FIXED: u32 = 3;
+const DRIVE_REMOTE: u32 = 4;
+const DRIVE_CDROM: u32 = 5;
+const DRIVE_RAMDISK: u32 = 6;
 
 /// The drive holding a canonical path must be local: fixed, removable or
 /// ramdisk. Network drives, optical media and undetermined roots are
