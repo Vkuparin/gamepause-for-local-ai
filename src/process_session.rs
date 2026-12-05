@@ -1,7 +1,7 @@
 //! Generic process provider: stop chosen executables for gaming and relaunch
 //! them afterwards. Untested with the real tools its presets name; the
 //! process mechanics themselves are exercised against stand-in executables.
-mod native;
+pub(crate) mod native;
 mod sealing;
 
 pub use sealing::{open, seal};

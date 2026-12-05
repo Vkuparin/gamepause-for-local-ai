@@ -67,7 +67,7 @@ The dashboard orders LM Studio, Ollama, Hermes, then Other AI apps, and measures
 | `provider_runtime.rs` | Kind/payload routing, exact queued-work binding checks and LM/Ollama runtime bridges |
 | `ollama_contract.rs` | Bounded evidence, validated typed candidates and limited wire construction |
 | `process_session.rs` | Generic process provider: stop/relaunch adapter, per-user sealed start commands and Win32 process control |
-| `custom_engine.rs` | Custom inference engines: typed profile, pure structural validation and preset templates; routing, runtime and UI arrive with later tickets |
+| `custom_engine.rs` | Custom inference engines: typed profile, pure structural validation, preset templates and the process boundary (identity-classified observation, exact capture, dispatch-only stop, absence confirmation); routing, runtime and UI arrive with later tickets |
 | `ollama_expiry.rs` | Frozen-remaining and legacy absolute-deadline policies, persisted evidence validation and expiry outcomes |
 | `ollama_session.rs` | Typed coordinator adapter and bounded loopback HTTP; absent-service capture |
 | `engine.rs` | Session state machine, journal, grace period, retries and interruption |
@@ -93,10 +93,10 @@ The larger modules are a root file plus private children in a directory of the s
 | `lmstudio.rs` (`Backend` contract, `LMStudio` client) | `command`, `websocket`, `snapshot`, `identity`, `loadout`, `diagnostics` |
 | `discovery.rs` (`Game`, `Discovery` refresh and retained inventories) | `launchers`, `metadata`, `registry`, `paths` |
 | `process_session.rs` (snapshot and adapter) | `native` (Win32 process control), `sealing` (DPAPI) |
-| `custom_engine.rs` (profile facade and re-exports) | `config` (profile types and validators), `presets` (pure templates) |
+| `custom_engine.rs` (profile facade and re-exports) | `config` (profile types and validators), `presets` (pure templates), `target` (process boundary: observation, capture, stop dispatch, confirmation), `native` (Windows implementation of the injectable OS seam) |
 | `tray.rs` (window callback, menu session, timer) | `icons`, `notifications`, `shell` |
 
-Unit tests of the larger modules live in `<module>/tests.rs` and keep their `module::tests::name` paths. Subprocess fixtures are invoked by exact name (`lmstudio::tests::command_descendant_fixture`, `lmstudio::tests::command_output_fixture`, `ownership::tests::child_claim_fixture`), so keep them directly in that file. `engine` and `diagnostics` tests borrow `ollama_session::tests::http_server`.
+Unit tests of the larger modules live in `<module>/tests.rs` and keep their `module::tests::name` paths. Subprocess fixtures are invoked by exact name (`lmstudio::tests::command_descendant_fixture`, `lmstudio::tests::command_output_fixture`, `ownership::tests::child_claim_fixture`, `custom_engine::tests::fixture_child`), so keep them directly in that file. `engine` and `diagnostics` tests borrow `ollama_session::tests::http_server`.
 
 The watcher polls native process metadata every two seconds by default on one persistent detection thread. Provider calls stay on the existing control thread, so a blocked capture/load does not stop periodic detection. The scanner only queries executable paths for new `(PID, creation time)` pairs, matches each known process against the inventory once per scan, and compares paths in place (`discovery::inside`/`same_path`) without allocating. Settings are compared by value, not by serializing them. A failed search for the LM Studio CLI stands for 30 seconds before `PATH` is walked again. Inventory refresh runs on a separate worker and retains the previous successful adapter inventory after errors. No installed-game directory tree is recursively scanned. Xbox folder roots are looked for on fixed drives only (`GetDriveTypeW`), when forced and otherwise every five minutes, and cached between; package discovery uses a bounded PowerShell query on the same cadence and is deferred during gaming.
 

@@ -1,5 +1,7 @@
-//! Profile validation and preset tests. Pure data only: nothing here touches
-//! the filesystem, network or DPAPI.
+//! Profile validation, preset and process-boundary tests. The mock
+//! boundary tests are pure: nothing here touches the filesystem, network or
+//! DPAPI. The fixture tests at the bottom spawn real stand-in processes and
+//! are #[ignore]d; run them explicitly with `cargo test -- --ignored`.
 
 use super::config::{
     BusyProbe, CustomProfile, DEFAULT_STARTUP_TIMEOUT_SECS, DEFAULT_STOP_TIMEOUT_SECS, Endpoint,
@@ -531,4 +533,592 @@ fn preset_templates_are_pure_and_incomplete() {
         assert!(template.draft_profile().validate().is_err());
         assert_eq!(template.draft_profile(), template.draft_profile());
     }
+}
+
+// --- Process boundary ------------------------------------------------------
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use super::native::WindowsEngineOs;
+use super::target::{
+    Candidate, Captured, Confirmation, EngineOs, Helper, HelperState, Observation, StopResult,
+    capture_target, classify, confirm_gone, confirm_stop, same_instance, stop_target,
+};
+use crate::process_session::{Found, Launch};
+
+/// Programmable stand-in for the OS seam. Every method records its calls
+/// and returns what the test programmed; failures are explicit, never
+/// silent, and the fake never invents an observation of its own.
+struct FakeOs {
+    observation: Observation,
+    observed: Vec<String>,
+    launch_result: Result<Launch, String>,
+    children_result: Result<Vec<Found>, String>,
+    started: Vec<(String, Option<String>)>,
+    start_result: Result<(), String>,
+    helper_result: Result<HelperState, String>,
+    terminated: Vec<(u32, Option<Launch>)>,
+    terminate_result: Result<(), String>,
+    alive_result: Result<bool, String>,
+}
+
+impl FakeOs {
+    fn new() -> Self {
+        Self {
+            observation: Observation::Absent,
+            observed: Vec::new(),
+            launch_result: Ok(Launch {
+                command_line: String::new(),
+                directory: String::new(),
+            }),
+            children_result: Ok(Vec::new()),
+            started: Vec::new(),
+            start_result: Ok(()),
+            helper_result: Ok(HelperState::Exited(0)),
+            terminated: Vec::new(),
+            terminate_result: Ok(()),
+            alive_result: Ok(false),
+        }
+    }
+}
+
+impl EngineOs for FakeOs {
+    fn observe(&mut self, path: &str) -> anyhow::Result<Observation> {
+        self.observed.push(path.to_string());
+        Ok(self.observation.clone())
+    }
+    fn launch_details(&mut self, _found: &Found) -> anyhow::Result<Launch> {
+        self.launch_result.clone().map_err(anyhow::Error::msg)
+    }
+    fn children(&mut self, _pid: u32) -> anyhow::Result<Vec<Found>> {
+        self.children_result.clone().map_err(anyhow::Error::msg)
+    }
+    fn alive(&mut self, _found: &Found) -> anyhow::Result<bool> {
+        self.alive_result.map_err(anyhow::Error::msg)
+    }
+    fn terminate(&mut self, found: &Found, expected: Option<&Launch>) -> anyhow::Result<()> {
+        self.terminated.push((found.pid, expected.cloned()));
+        self.terminate_result.map_err(anyhow::Error::msg)
+    }
+    fn start_stop_command(
+        &mut self,
+        path: &str,
+        working_dir: Option<&str>,
+    ) -> anyhow::Result<Helper> {
+        self.started
+            .push((path.to_string(), working_dir.map(String::from)));
+        self.start_result.clone().map_err(anyhow::Error::msg)?;
+        Ok(Helper::new(4242, 1, std::ptr::null_mut()))
+    }
+    fn helper_exited(&mut self, _helper: &Helper) -> anyhow::Result<HelperState> {
+        self.helper_result.map_err(anyhow::Error::msg)
+    }
+    fn listener_owners(&mut self, _port: u16) -> anyhow::Result<Vec<u32>> {
+        Ok(Vec::new())
+    }
+}
+
+fn fixture_found(pid: u32, birth: u64, path: &str) -> Found {
+    Found {
+        pid,
+        created_at: birth,
+        parent: 1,
+        path: path.into(),
+    }
+}
+
+fn fixture_launch() -> Launch {
+    Launch {
+        command_line: r#""C:\AI\engine\engine.exe" --serve"#.into(),
+        directory: r"C:\AI\engine".into(),
+    }
+}
+
+fn profile_with(stop: StopMethod) -> CustomProfile {
+    CustomProfile {
+        name: "Fixture".into(),
+        preset: Preset::Generic,
+        target_exe: r"C:\AI\engine\engine.exe".into(),
+        launcher: Launcher {
+            path: r"C:\AI\engine\start.cmd".into(),
+            working_dir: None,
+        },
+        stop: Some(stop),
+        allow_unmonitored_interrupt: true,
+        accept_launcher_model_state: true,
+        endpoint: None,
+        busy: None,
+        ready: None,
+        startup_timeout_secs: DEFAULT_STARTUP_TIMEOUT_SECS,
+        stop_timeout_secs: DEFAULT_STOP_TIMEOUT_SECS,
+    }
+}
+
+fn fake_helper() -> Helper {
+    Helper::new(4242, 1, std::ptr::null_mut())
+}
+
+#[test]
+fn classify_separates_instances_by_file_identity() {
+    let configured = r"C:\AI\engine\engine.exe";
+    let identity = (7u64, 9u64);
+    let candidate = |path: &str, identity: Option<(u64, u64)>| Candidate {
+        process: fixture_found(100, 555, path),
+        identity,
+    };
+    // The configured file itself is the only match.
+    let one = classify(configured, Some(identity), &[candidate(configured, Some(identity))]);
+    assert_eq!(one, Observation::One(fixture_found(100, 555, configured)));
+    // Nothing running: absence.
+    assert_eq!(classify(configured, Some(identity), &[]), Observation::Absent);
+    // Same name in another directory, different file: ignored, not ambiguous.
+    let ignored = classify(
+        configured,
+        Some(identity),
+        &[candidate(r"D:\Other\engine.exe", Some((7, 10)))],
+    );
+    assert_eq!(ignored, Observation::Absent);
+    // Two spellings of the same file (junction or hardlink): both count,
+    // and two instances of one file are ambiguous, never a safe single stop.
+    let aliased = classify(
+        configured,
+        Some(identity),
+        &[
+            candidate(configured, Some(identity)),
+            candidate(r"D:\Alias\engine.exe", Some(identity)),
+        ],
+    );
+    assert!(matches!(aliased, Observation::Ambiguous(_)));
+    // Same path, replaced file: a conflict, never silently ignored.
+    let replaced = classify(configured, Some(identity), &[candidate(configured, Some((7, 999)))]);
+    assert!(matches!(replaced, Observation::Unknown(_)));
+    // Unreadable identity at the configured path: unknown, not absence.
+    let unreadable = classify(configured, Some(identity), &[candidate(configured, None)]);
+    assert!(matches!(unreadable, Observation::Unknown(_)));
+    // Configured file gone but one process still running from it: that
+    // instance is still the engine, and still stoppable.
+    let orphan = classify(configured, None, &[candidate(configured, Some((7, 9)))]);
+    assert_eq!(orphan, Observation::One(fixture_found(100, 555, configured)));
+}
+
+#[test]
+fn same_instance_requires_pid_birth_and_path() {
+    let captured = fixture_found(100, 555, r"C:\AI\engine\engine.exe");
+    assert!(same_instance(
+        &fixture_found(100, 555, r"C:\AI\ENGINE\Engine.EXE"),
+        &captured
+    ));
+    assert!(!same_instance(
+        &fixture_found(101, 555, r"C:\AI\engine\engine.exe"),
+        &captured
+    ));
+    assert!(!same_instance(
+        &fixture_found(100, 556, r"C:\AI\engine\engine.exe"),
+        &captured
+    ));
+    assert!(!same_instance(
+        &fixture_found(100, 555, r"D:\Other\engine.exe"),
+        &captured
+    ));
+}
+
+#[test]
+fn capture_refuses_everything_but_one_verified_instance() {
+    let profile = profile_with(StopMethod::Terminate);
+    let found = fixture_found(100, 555, r"C:\AI\engine\engine.exe");
+    // One verified instance captures with its start details.
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(found.clone());
+    let captured = capture_target(&mut os, &profile).unwrap().unwrap();
+    assert_eq!(captured.found, found);
+    // Absence captures nothing and stops nothing.
+    let mut os = FakeOs::new();
+    assert!(capture_target(&mut os, &profile).unwrap().is_none());
+    // Ambiguity refuses.
+    let mut os = FakeOs::new();
+    os.observation = Observation::Ambiguous(vec![
+        found.clone(),
+        fixture_found(101, 556, r"C:\AI\engine\engine.exe"),
+    ]);
+    assert!(capture_target(&mut os, &profile).is_err());
+    // Unknown refuses.
+    let mut os = FakeOs::new();
+    os.observation = Observation::Unknown("snapshot failed".into());
+    assert!(capture_target(&mut os, &profile).is_err());
+    // Unreadable start details refuse the capture too.
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(found);
+    os.launch_result = Err("start details unreadable".into());
+    assert!(capture_target(&mut os, &profile).is_err());
+}
+
+#[test]
+fn stop_never_touches_anything_unprovable() {
+    let profile = profile_with(StopMethod::Terminate);
+    let found = fixture_found(100, 555, r"C:\AI\engine\engine.exe");
+    let captured = Captured {
+        found: found.clone(),
+        launch: fixture_launch(),
+    };
+    // Absent: a no-op that touches nothing.
+    let mut os = FakeOs::new();
+    assert!(matches!(
+        stop_target(&mut os, &profile, &captured).unwrap(),
+        StopResult::AlreadyGone
+    ));
+    assert!(os.terminated.is_empty() && os.started.is_empty());
+    // A changed instance (new birth on the same pid) is refused.
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(fixture_found(100, 999, r"C:\AI\engine\engine.exe"));
+    assert!(stop_target(&mut os, &profile, &captured).is_err());
+    assert!(os.terminated.is_empty());
+    // Ambiguous now: refused, the captured instance is left running.
+    let mut os = FakeOs::new();
+    os.observation = Observation::Ambiguous(vec![
+        found.clone(),
+        fixture_found(101, 1, r"C:\AI\engine\engine.exe"),
+    ]);
+    assert!(stop_target(&mut os, &profile, &captured).is_err());
+    // Unknown: refused.
+    let mut os = FakeOs::new();
+    os.observation = Observation::Unknown("no".into());
+    assert!(stop_target(&mut os, &profile, &captured).is_err());
+    // Unreadable children: refused, termination not attempted.
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(found.clone());
+    os.children_result = Err("children unreadable".into());
+    assert!(stop_target(&mut os, &profile, &captured).is_err());
+    // Live children: refused, termination not attempted.
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(found.clone());
+    os.children_result = Ok(vec![fixture_found(200, 1, r"C:\AI\engine\worker.exe")]);
+    assert!(stop_target(&mut os, &profile, &captured).is_err());
+    assert!(os.terminated.is_empty());
+}
+
+#[test]
+fn terminate_dispatch_only_touches_the_captured_instance() {
+    let profile = profile_with(StopMethod::Terminate);
+    let found = fixture_found(100, 555, r"C:\AI\engine\engine.exe");
+    let launch = fixture_launch();
+    let captured = Captured {
+        found: found.clone(),
+        launch: launch.clone(),
+    };
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(found.clone());
+    assert!(matches!(
+        stop_target(&mut os, &profile, &captured).unwrap(),
+        StopResult::TerminateIssued
+    ));
+    // Exactly one termination request, carrying the sealed start details.
+    assert_eq!(os.terminated.len(), 1);
+    assert_eq!(os.terminated[0].0, 100);
+    assert_eq!(os.terminated[0].1, Some(launch));
+    // Dispatch never waits: absence is confirmed later, and only then.
+    os.alive_result = Ok(true);
+    assert_eq!(confirm_gone(&mut os, &captured).unwrap(), Confirmation::Running);
+    os.alive_result = Ok(false);
+    assert_eq!(confirm_gone(&mut os, &captured).unwrap(), Confirmation::Stopped);
+}
+
+#[test]
+fn stop_command_never_falls_back_to_termination() {
+    let profile = profile_with(StopMethod::Command {
+        path: r"C:\AI\engine\stop.bat".into(),
+        working_dir: None,
+    });
+    let found = fixture_found(100, 555, r"C:\AI\engine\engine.exe");
+    let captured = Captured {
+        found: found.clone(),
+        launch: fixture_launch(),
+    };
+    // Dispatch starts the configured command and records it; termination
+    // is never requested, whatever the command does afterwards.
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(found.clone());
+    assert!(matches!(
+        stop_target(&mut os, &profile, &captured).unwrap(),
+        StopResult::CommandIssued(_)
+    ));
+    assert_eq!(os.started.len(), 1);
+    assert_eq!(os.started[0].0, r"C:\AI\engine\stop.bat");
+    assert_eq!(os.started[0].1, None);
+    assert!(os.terminated.is_empty());
+    // A failing start never terminates either.
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(found);
+    os.start_result = Err("Windows could not start the stop command".into());
+    assert!(stop_target(&mut os, &profile, &captured).is_err());
+    assert!(os.terminated.is_empty());
+}
+
+#[test]
+fn successful_command_dispatch_is_not_confirmation() {
+    let profile = profile_with(StopMethod::Command {
+        path: r"C:\AI\engine\stop.bat".into(),
+        working_dir: None,
+    });
+    let found = fixture_found(100, 555, r"C:\AI\engine\engine.exe");
+    let captured = Captured {
+        found,
+        launch: fixture_launch(),
+    };
+    let helper = fake_helper();
+    // Still running: hold.
+    let mut os = FakeOs::new();
+    os.helper_result = Ok(HelperState::Running);
+    assert_eq!(
+        confirm_stop(&mut os, &profile, &captured, &helper).unwrap(),
+        Confirmation::Running
+    );
+    // Exited 0 but the instance is still there: hold, never terminate.
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(fixture_found(100, 555, r"C:\AI\engine\engine.exe"));
+    assert!(confirm_stop(&mut os, &profile, &captured, &helper).is_err());
+    // Exited 0 and the instance is gone: stopped.
+    let mut os = FakeOs::new();
+    os.observation = Observation::Absent;
+    assert_eq!(
+        confirm_stop(&mut os, &profile, &captured, &helper).unwrap(),
+        Confirmation::Stopped
+    );
+    // Non-zero exit: hold, recovery retained.
+    let mut os = FakeOs::new();
+    os.helper_result = Ok(HelperState::Exited(1));
+    assert!(confirm_stop(&mut os, &profile, &captured, &helper).is_err());
+    // Exit status unreadable: hold.
+    let mut os = FakeOs::new();
+    os.helper_result = Err("exit status unavailable".into());
+    assert!(confirm_stop(&mut os, &profile, &captured, &helper).is_err());
+    // Unprovable evidence after exit: hold.
+    let mut os = FakeOs::new();
+    os.observation = Observation::Unknown("gone mid-check".into());
+    assert!(confirm_stop(&mut os, &profile, &captured, &helper).is_err());
+    // A different instance holding the path is not our stopped engine.
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(fixture_found(101, 2, r"C:\AI\engine\engine.exe"));
+    assert!(confirm_stop(&mut os, &profile, &captured, &helper).is_err());
+}
+
+// --- Native fixture tests --------------------------------------------------
+// These spawn real stand-in processes (copies of the test binary running
+// the ignored fixture_child test below). They are #[ignore]d because they
+// touch the real process table; run with `cargo test -- --ignored`.
+
+/// Fixture child: sleeps until its abort file appears or the backstop
+/// expires, so tests can exercise real process identity safely.
+#[test]
+#[ignore = "spawns and observes a real fixture process"]
+fn fixture_child() {
+    let abort = std::env::var("GAMEPAUSE_FIXTURE_ABORT").expect("abort path");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while Instant::now() < deadline {
+        if Path::new(&abort).exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// A temporary directory holding copies of the test binary as stand-in
+/// engine executables, removed on drop.
+struct FixtureDir(PathBuf);
+
+impl FixtureDir {
+    fn new(label: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "gamepause-boundary-{}-{label}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+    fn engine(&self, name: &str) -> PathBuf {
+        let path = self.0.join(name);
+        std::fs::copy(std::env::current_exe().unwrap(), &path).unwrap();
+        path
+    }
+}
+
+impl Drop for FixtureDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn spawn_fixture(engine: &Path, abort: &Path) -> u32 {
+    Command::new(engine)
+        .args(["--ignored", "--exact", "custom_engine::tests::fixture_child"])
+        .env("GAMEPAUSE_FIXTURE_ABORT", abort)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+        .id()
+}
+
+/// Poll observation until exactly one instance of the fixture shows up.
+fn wait_one(os: &mut WindowsEngineOs, engine: &str) -> Found {
+    for _ in 0..150 {
+        if let Observation::One(found) = os.observe(engine).unwrap() {
+            return found;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("the fixture process never became observable");
+}
+
+fn wait_absent(os: &mut WindowsEngineOs, engine: &str) {
+    for _ in 0..150 {
+        if os.observe(engine).unwrap() == Observation::Absent {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("the fixture process never left the process table");
+}
+
+#[test]
+#[ignore = "observes a real fixture process"]
+fn native_liveness_tracks_the_exact_instance() {
+    let dir = FixtureDir::new("liveness");
+    let engine = dir.engine("engine-fixture-liveness.exe");
+    let abort = dir.0.join("abort");
+    let pid = spawn_fixture(&engine, &abort);
+    let mut os = WindowsEngineOs;
+    let found = wait_one(&mut os, &engine.to_string_lossy());
+    assert_eq!(found.pid, pid);
+    assert!(os.alive(&found).unwrap());
+    // A different birth time on the same pid is not this instance.
+    let mut stale = found.clone();
+    stale.created_at += 1;
+    assert!(!os.alive(&stale).unwrap());
+    std::fs::write(&abort, "").unwrap();
+    wait_absent(&mut os, &engine.to_string_lossy());
+    assert!(!os.alive(&found).unwrap());
+}
+
+#[test]
+#[ignore = "captures and stops real fixture processes"]
+fn native_capture_stop_and_stale_refusal() {
+    let dir = FixtureDir::new("capture");
+    let engine = dir.engine("engine-fixture-capture.exe");
+    let abort = dir.0.join("abort");
+    let pid = spawn_fixture(&engine, &abort);
+    let mut os = WindowsEngineOs;
+    let profile = CustomProfile {
+        target_exe: engine.to_string_lossy().into(),
+        ..profile_with(StopMethod::Terminate)
+    };
+    let found = wait_one(&mut os, &engine.to_string_lossy());
+    assert_eq!(found.pid, pid);
+    let captured = capture_target(&mut os, &profile).unwrap().unwrap();
+    assert_eq!(captured.found.pid, pid);
+    // A stale capture is refused and the process is untouched.
+    let mut stale = captured.clone();
+    stale.found.created_at += 1;
+    assert!(stop_target(&mut os, &profile, &stale).is_err());
+    assert!(os.alive(&captured.found).unwrap());
+    // The real stop dispatches termination of the exact instance.
+    assert!(matches!(
+        stop_target(&mut os, &profile, &captured).unwrap(),
+        StopResult::TerminateIssued
+    ));
+    // Absence is confirmable with a later bounded check.
+    wait_absent(&mut os, &engine.to_string_lossy());
+    assert_eq!(
+        confirm_gone(&mut os, &captured).unwrap(),
+        Confirmation::Stopped
+    );
+    std::fs::write(&abort, "").unwrap();
+}
+
+#[test]
+#[ignore = "observes real fixture processes"]
+fn native_same_name_different_file_is_left_alone() {
+    let dir_a = FixtureDir::new("untouched-a");
+    let dir_b = FixtureDir::new("untouched-b");
+    let engine_a = dir_a.engine("engine-fixture-untouched.exe");
+    let engine_b = dir_b.engine("engine-fixture-untouched.exe");
+    let abort_a = dir_a.0.join("abort");
+    let abort_b = dir_b.0.join("abort");
+    let pid_b = spawn_fixture(&engine_b, &abort_b);
+    let pid_a = spawn_fixture(&engine_a, &abort_a);
+    let mut os = WindowsEngineOs;
+    // Observation of path A sees only A: same-named B is a different file.
+    let found_a = wait_one(&mut os, &engine_a.to_string_lossy());
+    assert_eq!(found_a.pid, pid_a);
+    let profile = CustomProfile {
+        target_exe: engine_a.to_string_lossy().into(),
+        ..profile_with(StopMethod::Terminate)
+    };
+    let captured = capture_target(&mut os, &profile).unwrap().unwrap();
+    assert!(matches!(
+        stop_target(&mut os, &profile, &captured).unwrap(),
+        StopResult::TerminateIssued
+    ));
+    wait_absent(&mut os, &engine_a.to_string_lossy());
+    // B is untouched, still running under its own identity.
+    let found_b = wait_one(&mut os, &engine_b.to_string_lossy());
+    assert_eq!(found_b.pid, pid_b);
+    assert!(os.alive(&found_b).unwrap());
+    std::fs::write(&abort_a, "").unwrap();
+    std::fs::write(&abort_b, "").unwrap();
+}
+
+#[test]
+#[ignore = "observes real fixture processes"]
+fn native_hardlinked_instances_are_ambiguous() {
+    let dir_a = FixtureDir::new("hardlink-a");
+    let dir_b = FixtureDir::new("hardlink-b");
+    let engine_a = dir_a.engine("engine-fixture-hardlink.exe");
+    let engine_b = dir_b.0.join("engine-fixture-hardlink.exe");
+    std::fs::hard_link(&engine_a, &engine_b).unwrap();
+    let abort_a = dir_a.0.join("abort");
+    let abort_b = dir_b.0.join("abort");
+    let pid_a = spawn_fixture(&engine_a, &abort_a);
+    let pid_b = spawn_fixture(&engine_b, &abort_b);
+    let mut os = WindowsEngineOs;
+    // Two processes, one file: ambiguity, never a capture.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let observation = loop {
+        let observation = os.observe(&engine_a.to_string_lossy()).unwrap();
+        if matches!(observation, Observation::Ambiguous(_)) {
+            break observation;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "both hardlinked instances never became observable"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let Observation::Ambiguous(instances) = observation else {
+        unreachable!("the loop only breaks on Ambiguous")
+    };
+    assert_eq!(instances.len(), 2);
+    // Stop refuses even with a manually captured instance of one of them.
+    let profile = CustomProfile {
+        target_exe: engine_a.to_string_lossy().into(),
+        ..profile_with(StopMethod::Terminate)
+    };
+    let captured = Captured {
+        found: instances
+            .iter()
+            .find(|found| found.pid == pid_a)
+            .unwrap()
+            .clone(),
+        launch: fixture_launch(),
+    };
+    assert!(stop_target(&mut os, &profile, &captured).is_err());
+    // Both processes are untouched.
+    let found_b = instances.iter().find(|found| found.pid == pid_b).unwrap();
+    assert!(os.alive(&captured.found).unwrap());
+    assert!(os.alive(found_b).unwrap());
+    std::fs::write(&abort_a, "").unwrap();
+    std::fs::write(&abort_b, "").unwrap();
 }

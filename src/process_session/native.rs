@@ -6,9 +6,11 @@ use anyhow::{Context, Result, bail};
 use std::ffi::c_void;
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, FILETIME, GetLastError, HANDLE,
-        HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_OBJECT_0,
+        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
+        ERROR_PATH_NOT_FOUND, FILETIME, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
+        WAIT_OBJECT_0,
     },
+    Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, CreateFileW, GetFileInformationByHandle},
     System::{
         Diagnostics::{
             Debug::ReadProcessMemory,
@@ -17,13 +19,18 @@ use windows_sys::Win32::{
                 TH32CS_SNAPPROCESS,
             },
         },
+        NetworkManagement::IpHelper::{
+            GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+        },
         Threading::{
-            CREATE_NEW_CONSOLE, CreateProcessW, GetProcessTimes, OpenProcess, PROCESS_INFORMATION,
-            PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-            PROCESS_TERMINATE, PROCESS_VM_READ, QueryFullProcessImageNameW, STARTF_USESHOWWINDOW,
-            STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+            CREATE_NEW_CONSOLE, CREATE_NO_WINDOW, CreateProcessW, GetExitCodeProcess,
+            GetProcessTimes, OpenProcess, PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+            PROCESS_VM_READ, QueryFullProcessImageNameW, STARTF_USESHOWWINDOW, STARTUPINFOW,
+            TerminateProcess, WaitForSingleObject,
         },
     },
+    Networking::WinSock::AF_INET,
     UI::WindowsAndMessaging::{
         EnumWindows, GetWindowThreadProcessId, PostMessageW, SW_SHOWMINNOACTIVE, WM_CLOSE,
     },
@@ -53,6 +60,20 @@ fn open(pid: u32, access: u32) -> Result<Handle> {
         bail!("Windows refused access to the process");
     }
     Ok(Handle(handle))
+}
+/// Open for liveness or exact termination. A pid that no longer exists is
+/// proof of absence, not an error; access denial or any other failure
+/// proves nothing and stays an error.
+fn open_live(pid: u32, access: u32) -> Result<Option<Handle>> {
+    let handle = unsafe { OpenProcess(access, 0, pid) };
+    if handle.is_null() {
+        let error = unsafe { GetLastError() };
+        if error == ERROR_INVALID_PARAMETER {
+            return Ok(None);
+        }
+        bail!("Windows refused access to the process");
+    }
+    Ok(Some(Handle(handle)))
 }
 fn image(handle: &Handle) -> Result<String> {
     let mut buffer = vec![0u16; 32_768];
@@ -332,4 +353,302 @@ pub fn launch(launch: &Launch) -> Result<()> {
         CloseHandle(process.hProcess);
     }
     Ok(())
+}
+
+// --- Custom-engine observation and exact-stop primitives -----------------
+// These extend observation without touching the generic replay above: the
+// legacy stop path stays exactly as it was.
+
+/// File identity: volume serial number plus file index. Two spellings of
+/// the same file (junction, 8.3 short name, hard link) share one identity;
+/// a different file never does. A missing file is None; an unreadable one
+/// is an error, because guessing would be worse than not knowing.
+pub fn file_identity(path: &str) -> Result<Option<(u64, u64)>> {
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_WRITE: u32 = 2;
+    const OPEN_EXISTING: u32 = 3;
+    let wide = crate::wide(path);
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        let error = unsafe { GetLastError() };
+        if error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND {
+            return Ok(None);
+        }
+        bail!("File identity unavailable");
+    }
+    let handle = Handle(raw);
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(handle.0, &mut info) } == 0 {
+        bail!("File identity unavailable");
+    }
+    Ok(Some((
+        info.dwVolumeSerialNumber as u64,
+        ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
+    )))
+}
+
+/// Every live process image with this file name, from any directory. This
+/// only reports what the snapshot shows; identity classification belongs
+/// above. Enumeration failure is an error, never an empty result.
+pub fn scan_images(name: &str) -> Result<Vec<Found>> {
+    let name = name.to_ascii_lowercase();
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        bail!("Could not list running processes");
+    }
+    let snapshot = Handle(snapshot);
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    let mut found = Vec::new();
+    let mut more = unsafe { Process32FirstW(snapshot.0, &mut entry) } != 0;
+    while more {
+        let length = entry
+            .szExeFile
+            .iter()
+            .position(|c| *c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let entry_name = String::from_utf16_lossy(&entry.szExeFile[..length]).to_ascii_lowercase();
+        // Open only processes whose file name matches, whatever the directory.
+        if entry_name == name
+            && let Some((path, birth)) = inventory_identity(entry.th32ProcessID)?
+        {
+            if found.len() >= super::MAX_PROCESSES {
+                bail!("Too many matching processes; residency is unknown");
+            }
+            found.push(Found {
+                pid: entry.th32ProcessID,
+                created_at: birth,
+                parent: entry.th32ParentProcessID,
+                path,
+            });
+        }
+        more = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
+    }
+    enumeration_finished(unsafe { GetLastError() })?;
+    Ok(found)
+}
+
+/// Live children of a process, verified while both are observed. This is
+/// deliberately conservative: any live child might own GPU or VRAM the
+/// parent does not, and a positive answer blocks automatic termination.
+pub fn children(parent: u32) -> Result<Vec<Found>> {
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        bail!("Could not list running processes");
+    }
+    let snapshot = Handle(snapshot);
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    let mut found = Vec::new();
+    let mut more = unsafe { Process32FirstW(snapshot.0, &mut entry) } != 0;
+    while more {
+        if entry.th32ParentProcessID == parent
+            && entry.th32ProcessID != parent
+            && let Some((path, birth)) = inventory_identity(entry.th32ProcessID)?
+        {
+            if found.len() >= super::MAX_PROCESSES {
+                bail!("Too many child processes; termination stays unknown");
+            }
+            found.push(Found {
+                pid: entry.th32ProcessID,
+                created_at: birth,
+                parent,
+                path,
+            });
+        }
+        more = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
+    }
+    enumeration_finished(unsafe { GetLastError() })?;
+    Ok(found)
+}
+
+/// Whether the exact instance (pid, creation time, path) is still alive.
+/// A pid that is gone or reused answers false; an access failure is an
+/// error, because it proves nothing either way.
+pub fn alive(process: &Found) -> Result<bool> {
+    let handle = match open_live(
+        process.pid,
+        PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+    )? {
+        // A gone pid is absence, and absence is provable.
+        None => return Ok(false),
+        Some(handle) => handle,
+    };
+    if unsafe { WaitForSingleObject(handle.0, 0) } == WAIT_OBJECT_0 {
+        return Ok(false);
+    }
+    // Identity failure here means the process died mid-check or the pid was
+    // reused; both mean the captured instance is not running.
+    Ok(verify_identity(&handle, process).is_ok())
+}
+
+/// Exact-process termination of a captured instance: verify identity on the
+/// live handle, compare the sealed start command when captured, and request
+/// the exit. Dispatch only — this never waits, and the coordinator confirms
+/// absence with a later bounded liveness check.
+pub fn terminate_exact(process: &Found, expected: Option<&Launch>) -> Result<()> {
+    let access = PROCESS_SYNCHRONIZE
+        | PROCESS_TERMINATE
+        | PROCESS_QUERY_LIMITED_INFORMATION
+        | if expected.is_some() {
+            PROCESS_QUERY_INFORMATION | PROCESS_VM_READ
+        } else {
+            0
+        };
+    let handle = match open_live(process.pid, access)? {
+        // Already gone: there is nothing to end, and confirmation will
+        // prove the absence. This is not a failed dispatch.
+        None => return Ok(()),
+        Some(handle) => handle,
+    };
+    verify_identity(&handle, process)?;
+    if let Some(expected) = expected
+        && !super::same_launch(&launch_from_handle(&handle)?, expected)
+    {
+        bail!("Process start details changed; it was left running");
+    }
+    if unsafe { WaitForSingleObject(handle.0, 0) } == WAIT_OBJECT_0 {
+        return Ok(());
+    }
+    if unsafe { TerminateProcess(handle.0, 1) } == 0 {
+        bail!("Windows refused to end the process");
+    }
+    Ok(())
+}
+
+/// Process ids listening on a local IPv4 port at a loopback or wildcard
+/// address, reusing the bounded IP Helper pattern. An empty list means no
+/// listener yet; another process's id is a conflict, never a match.
+pub fn listener_owners(port: u16) -> Result<Vec<u32>> {
+    const WILDCARD: u32 = 0;
+    const LOOPBACK: u32 = 0x7F00_0001;
+    let mut owners = Vec::new();
+    let mut bytes = 0u32;
+    unsafe {
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut bytes,
+            0,
+            AF_INET as u32,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        )
+    };
+    let row_size = size_of::<MIB_TCPROW_OWNER_PID>();
+    for attempt in 0..2 {
+        if !(4..=4 * 1024 * 1024).contains(&bytes) {
+            bail!("TCP ownership evidence exceeds bounds");
+        }
+        let mut data = vec![0u32; (bytes as usize).div_ceil(4)];
+        let status = unsafe {
+            GetExtendedTcpTable(
+                data.as_mut_ptr().cast(),
+                &mut bytes,
+                0,
+                AF_INET as u32,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        if status != 0 {
+            if status == 122 && attempt == 0 {
+                continue;
+            }
+            bail!("Cannot verify endpoint ownership");
+        }
+        let count = data[0] as usize;
+        if count > (bytes as usize).saturating_sub(4) / row_size {
+            bail!("Invalid TCP ownership evidence");
+        }
+        for index in 0..count {
+            let row = unsafe { data.as_ptr().cast::<u8>().add(4 + index * row_size) };
+            let row = unsafe { std::ptr::read_unaligned(row.cast::<MIB_TCPROW_OWNER_PID>()) };
+            let local_address = row.dwLocalAddr.to_be();
+            if (local_address == WILDCARD || local_address == LOOPBACK)
+                && (row.dwLocalPort as u16).to_be() == port
+                && !owners.contains(&row.dwOwningPid)
+            {
+                owners.push(row.dwOwningPid);
+            }
+        }
+        break;
+    }
+    Ok(owners)
+}
+
+/// Start a user-configured stop command (a .cmd/.bat run through cmd.exe)
+/// and keep the helper process alive so its exit status can be read later.
+/// This is dispatch only: the caller confirms the engine's absence with a
+/// separate bounded check, because a successful start is never a stop.
+/// The returned process handle is owned by the caller, who must close it.
+pub fn start_helper(path: &str, working_dir: Option<&str>) -> Result<(u32, u64, HANDLE)> {
+    if path.contains('"') {
+        bail!("The stop command path contains a quote character");
+    }
+    let command_line = crate::wide(&format!("cmd.exe /c \"{path}\""));
+    // Relative references inside the script resolve against the script's
+    // own directory unless the profile gives another working directory.
+    let directory = match working_dir {
+        Some(dir) => Some(dir.to_string()),
+        None => std::path::Path::new(path)
+            .parent()
+            .map(|parent| parent.to_string_lossy().into_owned()),
+    };
+    let directory = directory.map(|dir| crate::wide(&dir));
+    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    startup.cb = size_of::<STARTUPINFOW>() as u32;
+    let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe {
+        CreateProcessW(
+            std::ptr::null(),
+            command_line.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            CREATE_NO_WINDOW,
+            std::ptr::null(),
+            directory
+                .as_ref()
+                .map_or(std::ptr::null(), |dir| dir.as_ptr()),
+            &startup,
+            &mut process,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error())
+            .context("Windows could not start the stop command");
+    }
+    unsafe { CloseHandle(process.hThread) };
+    let created = match created_at(&Handle(process.hProcess)) {
+        Ok(created) => created,
+        Err(error) => {
+            unsafe { CloseHandle(process.hProcess) };
+            return Err(error).context("The stop command started but its identity is unknown");
+        }
+    };
+    Ok((process.dwProcessId, created, process.hProcess))
+}
+
+/// The helper's current state: still running, or exited with this status.
+/// An unreadable exit status is an error, never a guess.
+pub fn helper_exited(handle: HANDLE) -> Result<Option<u32>> {
+    if unsafe { WaitForSingleObject(handle, 0) } != WAIT_OBJECT_0 {
+        return Ok(None);
+    }
+    let mut status = 0u32;
+    if unsafe { GetExitCodeProcess(handle, &mut status) } == 0 {
+        bail!("Cannot read the stop command's exit status");
+    }
+    Ok(Some(status))
 }
