@@ -4,6 +4,8 @@
 //! construction and validation tests run everywhere, while the fixture
 //! tests spawn real stand-in processes or touch real files and are
 //! #[ignore]d; run them explicitly with `cargo test -- --ignored`.
+//! The HTTP probe tests bind ephemeral localhost fixtures and use DPAPI
+//! sealing; they run in the normal suite and never touch default services.
 
 use super::config::{
     BusyProbe, CustomProfile, DEFAULT_STARTUP_TIMEOUT_SECS, DEFAULT_STOP_TIMEOUT_SECS, Endpoint,
@@ -1762,4 +1764,929 @@ fn native_working_dir_rules() {
         PathBuf::from(r"C:\AI\sub")
     );
     assert!(default_working_dir(Path::new("C:\\")).is_err());
+}
+
+// ======================= HTTP probe tests =======================
+//
+// These bind ephemeral localhost fixtures and use DPAPI sealing; they run
+// in the normal suite. Nothing here touches default services, real URLs or
+// listeners the fixtures do not own.
+
+use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use super::probe::{
+    MAX_PROBE_DEADLINE, MAX_PROBE_RESPONSE_BYTES, PROBE_DEADLINE, BusyObservation, Probe,
+    ProbeCategory, ProbeKind, ReadyObservation,
+};
+use super::target::{EngineOs, Helper, HelperState, Observation};
+use crate::process_session::{Found, Launch, seal_value};
+
+/// One scripted server response.
+struct Scripted {
+    status: u16,
+    body: Vec<u8>,
+    location: Option<String>,
+    /// Delay before writing anything (deadline tests).
+    stall: Duration,
+}
+
+impl Scripted {
+    fn new(status: u16, body: Vec<u8>) -> Scripted {
+        Scripted {
+            status,
+            body,
+            location: None,
+            stall: Duration::ZERO,
+        }
+    }
+    fn json(status: u16, value: serde_json::Value) -> Scripted {
+        Scripted::new(status, serde_json::to_vec(&value).unwrap())
+    }
+    fn redirect(status: u16, location: &str) -> Scripted {
+        Scripted {
+            status,
+            body: Vec::new(),
+            location: Some(location.into()),
+            stall: Duration::ZERO,
+        }
+    }
+    fn stalling(status: u16, stall: Duration) -> Scripted {
+        Scripted {
+            status,
+            body: b"{}".to_vec(),
+            location: None,
+            stall,
+        }
+    }
+}
+
+/// One request as the fixture saw it: path and Authorization header only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecordedRequest {
+    path: String,
+    authorization: ***
+}
+
+/// A localhost stand-in that records every request it receives and serves
+/// scripted responses. After the script runs out it keeps accepting for a
+/// short grace window and records anything else, so an accidental redirect
+/// follow or duplicate request is caught instead of silently refused.
+/// Binds an ephemeral port only. Windows accepted sockets inherit the
+/// listener's non-blocking mode, so every accepted stream is set back to
+/// blocking, exactly like `ollama_session::tests::http_server`.
+struct Recorder {
+    endpoint: String,
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Recorder {
+    fn start(script: Vec<Scripted>) -> Recorder {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let endpoint = format!("127.0.0.1:{}", listener.local_addr().expect("address").port());
+        listener.set_nonblocking(true).expect("nonblocking listener");
+        let requests: Arc<Mutex<Vec<RecordedRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let handle = std::thread::spawn(move || {
+            let started = Instant::now();
+            let mut script = script.into_iter();
+            let mut last = started;
+            loop {
+                // Safety valve: the thread never outlives the test.
+                if started.elapsed() > Duration::from_secs(10) {
+                    break;
+                }
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        last = Instant::now();
+                        stream.set_nonblocking(false).expect("blocking stream");
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .expect("read timeout");
+                        stream
+                            .set_write_timeout(Some(Duration::from_secs(2)))
+                            .expect("write timeout");
+                        if let Some(request) = read_request(&mut stream) {
+                            recorded.lock().expect("request lock").push(request);
+                        }
+                        let response = script.next().unwrap_or(Scripted::new(500, b"{}".to_vec()));
+                        write_response(&mut stream, &response);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        // Exit shortly after the script ran out so a stray
+                        // extra request is recorded instead of refused.
+                        if script.peek().is_none() && last.elapsed() > Duration::from_millis(250) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Recorder {
+            endpoint,
+            requests,
+            handle: Some(handle),
+        }
+    }
+
+    fn requests(&self) -> Vec<RecordedRequest> {
+        self.requests.lock().expect("request lock").clone()
+    }
+
+    fn join(self) {
+        if let Some(handle) = self.handle {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Read one request head and record its path and Authorization header.
+/// A probe GET has no body; the head ends at the empty line.
+fn read_request(stream: &mut TcpStream) -> Option<RecordedRequest> {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while head.len() < 8192 {
+        if stream.read_exact(&mut byte).is_err() {
+            return None;
+        }
+        head.push(byte[0]);
+        if head.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let head = String::from_utf8_lossy(&head);
+    let mut lines = head.lines();
+    let request_line = lines.next()?;
+    let path = request_line.split_whitespace().nth(1)?.to_string();
+    let authorization = lines.find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("authorization")
+            .then(|| value.trim().to_string())
+    });
+    Some(RecordedRequest {
+        path,
+        authorization,
+    })
+}
+
+/// Write one scripted response. Write errors are ignored: the client may
+/// have hung up (cap or deadline tests), and the recorder must keep
+/// looping regardless.
+fn write_response(stream: &mut TcpStream, response: &Scripted) {
+    if !response.stall.is_zero() {
+        std::thread::sleep(response.stall);
+    }
+    let reason = match response.status {
+        200 => "OK",
+        302 => "Found",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Status",
+    };
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        response.status,
+        reason,
+        response.body.len()
+    );
+    if let Some(location) = &response.location {
+        head.push_str(&format!("Location: {location}\r\n"));
+    }
+    head.push_str("\r\n");
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(&response.body);
+    let _ = stream.flush();
+}
+
+/// A minimal [`EngineOs`] for probe tests: only listener ownership is
+/// simulated; every other method would mean the probe strayed outside its
+/// read-only observation scope.
+struct ProbeOs {
+    owners: std::result::Result<Vec<u32>, ()>,
+    queried: Vec<u16>,
+}
+
+impl ProbeOs {
+    /// The tracked process (pid 4242) is the only listener on the port.
+    fn tracked() -> ProbeOs {
+        ProbeOs {
+            owners: Ok(vec![4242]),
+            queried: Vec::new(),
+        }
+    }
+}
+
+impl EngineOs for ProbeOs {
+    fn observe(&mut self, _path: &str) -> anyhow::Result<Observation> {
+        unimplemented!("a probe never observes processes");
+    }
+    fn launch_details(&mut self, _found: &Found) -> anyhow::Result<Launch> {
+        unimplemented!("a probe never reads launch details");
+    }
+    fn children(&mut self, _pid: u32) -> anyhow::Result<Vec<Found>> {
+        unimplemented!("a probe never walks children");
+    }
+    fn alive(&mut self, _found: &Found) -> anyhow::Result<bool> {
+        unimplemented!("a probe never checks liveness");
+    }
+    fn terminate(&mut self, _found: &Found, _expected: Option<&Launch>) -> anyhow::Result<()> {
+        unimplemented!("a probe never terminates");
+    }
+    fn start_stop_command(
+        &mut self,
+        _path: &str,
+        _working_dir: Option<&str>,
+    ) -> anyhow::Result<Helper> {
+        unimplemented!("a probe never starts stop commands");
+    }
+    fn start_launcher(
+        &mut self,
+        _plan: &LauncherPlan,
+    ) -> anyhow::Result<(Helper, LaunchReceipt)> {
+        unimplemented!("a probe never starts launchers");
+    }
+    fn helper_exited(&mut self, _helper: &Helper) -> anyhow::Result<HelperState> {
+        unimplemented!("a probe never checks helpers");
+    }
+    fn listener_owners(&mut self, port: u16) -> anyhow::Result<Vec<u32>> {
+        self.queried.push(port);
+        self.owners
+            .clone()
+            .map_err(|_| anyhow::anyhow!("listener query failed"))
+    }
+}
+
+/// A profile pointing at `endpoint`, with the given busy/ready probes.
+fn probe_profile(
+    endpoint: &str,
+    busy: Option<BusyProbe>,
+    ready: Option<ReadyProbe>,
+) -> CustomProfile {
+    let mut profile = valid_profile();
+    profile.endpoint = Some(Endpoint {
+        address: endpoint.into(),
+        sealed_bearer: None,
+    });
+    profile.busy = busy;
+    profile.ready = ready;
+    profile
+}
+
+fn busy_all_zero(path: &str, fields: Vec<Vec<&str>>) -> BusyProbe {
+    BusyProbe::JsonAllZero {
+        path: path.into(),
+        fields: fields
+            .into_iter()
+            .map(|field| field.into_iter().map(Into::into).collect())
+            .collect(),
+    }
+}
+
+#[test]
+fn probe_absent_probes_report_unmonitored_and_process_only() {
+    // No endpoint traffic at all: the helper short-circuits before any
+    // request, so a stale 127.0.0.1:8080 is fine here.
+    let profile = probe_profile("127.0.0.1:8080", None, None);
+    let probe = Probe::new(&profile).unwrap();
+    let mut os = ProbeOs::tracked();
+    let busy = probe.busy(&profile, &mut os, 4242);
+    assert_eq!(busy.observation, BusyObservation::Unmonitored);
+    assert_eq!(busy.diagnostic.kind, ProbeKind::Busy);
+    assert_eq!(busy.diagnostic.category, None);
+    let ready = probe.ready(&profile, &mut os, 4242);
+    assert_eq!(ready.observation, ReadyObservation::ProcessOnly);
+    assert_eq!(ready.diagnostic.kind, ProbeKind::Ready);
+}
+
+#[test]
+fn configured_probe_failure_is_never_unmonitored_or_idle() {
+    let recorder = Recorder::start(vec![Scripted::new(503, b"{}".to_vec())]);
+    let profile = probe_profile(
+        &recorder.endpoint,
+        Some(busy_all_zero("/v1/requests", vec![vec!["running"]])),
+        None,
+    );
+    let probe = Probe::new(&profile).unwrap();
+    let mut os = ProbeOs::tracked();
+    let busy = probe.busy(&profile, &mut os, 4242);
+    assert_eq!(
+        busy.observation,
+        BusyObservation::Unknown(ProbeCategory::HttpStatus)
+    );
+    assert_eq!(busy.diagnostic.category, Some(ProbeCategory::HttpStatus));
+    assert_eq!(busy.diagnostic.http_status, Some(503));
+    // A listener mismatch must not become unmonitored permission either.
+    let mut wrong_os = ProbeOs {
+        owners: Ok(vec![999]),
+        queried: Vec::new(),
+    };
+    let busy = probe.busy(&profile, &mut wrong_os, 4242);
+    assert_eq!(
+        busy.observation,
+        BusyObservation::Unknown(ProbeCategory::ListenerMismatch)
+    );
+    recorder.join();
+    assert_eq!(recorder.requests().len(), 1);
+}
+
+#[test]
+fn busy_all_zero_is_idle_with_exactly_one_request() {
+    let recorder = Recorder::start(vec![Scripted::json(
+        200,
+        json!({"running": 0, "waiting": 0, "extra": 5}),
+    )]);
+    let profile = probe_profile(
+        &recorder.endpoint,
+        Some(busy_all_zero(
+            "/v1/requests",
+            vec![vec!["running"], vec!["waiting"]],
+        )),
+        None,
+    );
+    let probe = Probe::new(&profile).unwrap();
+    let mut os = ProbeOs::tracked();
+    let busy = probe.busy(&profile, &mut os, 4242);
+    assert_eq!(busy.observation, BusyObservation::Idle);
+    // Exactly one request in one unit, on the configured path only, and
+    // the listener was re-checked around it (before and after).
+    let requests = recorder.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/v1/requests");
+    assert_eq!(requests[0].authorization, None);
+    assert_eq!(os.queried.len(), 2);
+    recorder.join();
+}
+
+#[test]
+fn busy_nested_all_zero_is_idle() {
+    let recorder = Recorder::start(vec![Scripted::json(
+        200,
+        json!({"metrics": {"queued": 0}}),
+    )]);
+    let profile = probe_profile(
+        &recorder.endpoint,
+        Some(busy_all_zero("/metrics", vec![vec!["metrics", "queued"]])),
+        None,
+    );
+    let probe = Probe::new(&profile).unwrap();
+    let mut os = ProbeOs::tracked();
+    assert_eq!(probe.busy(&profile, &mut os, 4242).observation, BusyObservation::Idle);
+    recorder.join();
+}
+
+#[test]
+fn busy_positive_count_wins_over_missing_and_invalid() {
+    let recorder = Recorder::start(vec![
+        Scripted::json(200, json!({"running": 0, "waiting": 3})),
+        Scripted::json(200, json!({"running": 2})),
+        Scripted::json(200, json!({"running": 1, "waiting": "x"})),
+    ]);
+    let profile = probe_profile(
+        &recorder.endpoint,
+        Some(busy_all_zero(
+            "/v1/requests",
+            vec![vec!["running"], vec!["waiting"]],
+        )),
+        None,
+    );
+    let probe = Probe::new(&profile).unwrap();
+    let mut os = ProbeOs::tracked();
+    assert_eq!(
+        probe.busy(&profile, &mut os, 4242).observation,
+        BusyObservation::Busy
+    );
+    // A positive count beats a missing field.
+    assert_eq!(
+        probe.busy(&profile, &mut os, 4242).observation,
+        BusyObservation::Busy
+    );
+    // A positive count beats an invalid field.
+    assert_eq!(
+        probe.busy(&profile, &mut os, 4242).observation,
+        BusyObservation::Busy
+    );
+    assert_eq!(recorder.requests().len(), 3);
+    recorder.join();
+}
+
+#[test]
+fn busy_missing_field_is_unknown_not_idle() {
+    let recorder = Recorder::start(vec![Scripted::json(200, json!({"running": 0}))]);
+    let profile = probe_profile(
+        &recorder.endpoint,
+        Some(busy_all_zero(
+            "/v1/requests",
+            vec![vec!["running"], vec!["waiting"]],
+        )),
+        None,
+    );
+    let probe = Probe::new(&profile).unwrap();
+    let mut os = ProbeOs::tracked();
+    // Partial zero data is not idle.
+    assert_eq!(
+        probe.busy(&profile, &mut os, 4242).observation,
+        BusyObservation::Unknown(ProbeCategory::MissingField)
+    );
+    recorder.join();
+}
+
+#[test]
+fn busy_invalid_counts_are_unknown() {
+    let recorder = Recorder::start(vec![
+        Scripted::json(200, json!({"running": -1})),
+        Scripted::json(200, json!({"running": "0"})),
+        Scripted::json(200, json!({"running": true})),
+        Scripted::json(200, json!({"running": null})),
+        Scripted::json(200, json!({"running": []})),
+        Scripted::new(200, br#"{"running": 1e999}"#.to_vec()),
+    ]);
+    let profile = probe_profile(
+        &recorder.endpoint,
+        Some(busy_all_zero("/v1/requests", vec![vec!["running"]])),
+        None,
+    );
+    let probe = Probe::new(&profile).unwrap();
+    let mut os = ProbeOs::tracked();
+    for _ in 0..5 {
+        assert_eq!(
+            probe.busy(&profile, &mut os, 4242).observation,
+            BusyObservation::Unknown(ProbeCategory::InvalidField)
+        );
+    }
+    // A number too large for f64 is not a count either; the exact
+    // category depends on JSON parsing, but it is never idle.
+    assert!(matches!(
+        probe.busy(&profile, &mut os, 4242).observation,
+        BusyObservation::Unknown(_)
+    ));
+    recorder.join();
+}
+
+#[test]
+fn busy_malformed_json_is_unknown() {
+    let recorder = Recorder::start(vec![Scripted::new(200, b"{not json".to_vec())]);
+    let profile = probe_profile(
+        &recorder.endpoint,
+        Some(busy_all_zero("/v1/requests", vec![vec!["running"]])),
+        None,
+    );
+    let probe = Probe::new(&profile).unwrap();
+    let mut os = ProbeOs::tracked();
+    assert_eq!(
+        probe.busy(&profile, &mut os, 4242).observation,
+        BusyObservation::Unknown(ProbeCategory::MalformedPayload)
+    );
+    recorder.join();
+}
+
+#[test]
+fn oversized_response_is_capped_and_unknown() {
+    let oversized = vec![b'a'; MAX_PROBE_RESPONSE_BYTES + 4096];
+    let recorder = Recorder::start(vec![Scripted::new(200, oversized)]);
+    let profile = probe_profile(
+        &recorder.endpoint,
+        Some(busy_all_zero("/v1/requests", vec![vec!["running"]])),
+        None,
+    );
+    let probe = Probe::new(&profile).unwrap();
+    let mut os = ProbeOs::tracked();
+    // The reader stops at cap+1 bytes; the round is Unknown, never idle.
+    assert_eq!(
+        probe.busy(&profile, &mut os, 4242).observation,
+        BusyObservation::Unknown(ProbeCategory::ResponseTooLarge)
+    );
+    recorder.join();
+}
+
+#[test]
+fn redirect_is_not_followed_and_decoy_sees_nothing() {
+    let decoy = Recorder::start(Vec::new());
+    let recorder = Recorder::start(vec![Scripted::redirect(
+        302,
+        &format!("http://{}/stolen", decoy.endpoint),
+    )]);
+    let profile = probe_profile(
+        &recorder.endpoint,
+        Some(busy_all_zero("/v1/requests", vec![vec!["running"]])),
+        None,
+    );
+    let probe = Probe::new(&profile).unwrap();
+    let mut os = ProbeOs::tracked();
+    let busy = probe.busy(&profile, &mut os, 4242);
+    assert_eq!(
+        busy.observation,
+        BusyObservation::Unknown(ProbeCategory::Redirect)
+    );
+    assert_eq!(busy.diagnostic.http_status, Some(302));
+    // The main fixture saw exactly the configured request; the decoy,
+    // which the redirect pointed at, saw nothing.
+    let requests = recorder.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/v1/requests");
+    assert!(decoy.requests().is_empty());
+    recorder.join();
+    decoy.join();
+}
+
+#[test]
+fn bearer_is_sent_from_the_sealed_value_only() {
+    let sealed = seal_value(&"probe-sentinel-token").unwrap();
+    let recorder = Recorder::start(vec![Scripted::json(200, json!({"running": 0}))]);
+    let mut profile = probe_profile(
+        &recorder.endpoint,
+        Some(busy_all_zero("/v1/requests", vec![vec!["running"]])),
+        None,
+    );
+    profile.endpoint.as_mut().unwrap().sealed_bearer = Some(sealed);
+    let probe = Probe::new(&profile).unwrap();
+    let mut os = ProbeOs::tracked();
+    assert_eq!(probe.busy(&profile, &mut os, 4242).observation, BusyObservation::Idle);
+    let requests = recorder.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].authorization.as_deref(),
+        Some("Bearer ***")
+    );
+    recorder.join();
+}
+
+#[test]
+fn bearer_with_control_characters_is_refused_without_a_request() {
+    let sealed = seal_value(&"bad\r\nX-Injected: 1").unwrap();
+    let recorder = Recorder::start(Vec::new());
+    let mut profile = probe_profile(
+        &recorder.endpoint,
+        Some(busy_all_zero("/v1/requests", vec![vec!["running"]])),
+        None,
+    );
+    profile.endpoint.as_mut().unwrap().sealed_bearer = Some(sealed);
+    let probe = Probe::new(&profile).unwrap();
+    let mut os = ProbeOs::tracked();
+    let busy = probe.busy(&profile, &mut os, 4242);
+    assert_eq!(busy.observation, BusyObservation::Unknown(ProbeCategory::Bearer));
+    // Refused before the request: nothing reached the listener.
+    assert!(recorder.requests().is_empty());
+    recorder.join();
+}
+
+#[test]
+fn listener_must_be_exactly_the_tracked_process() {
+    let recorder = Recorder::start(Vec::new());
+    let profile = probe_profile(
+        &recorder.endpoint,
+        Some(busy_all_zero("/v1/requests", vec![vec!["running"]])),
+        None,
+    );
+    let probe = Probe::new(&profile).unwrap();
+    // Another owner, no owner, two owners and a failed query are all
+    // mismatches; none of them produces a request.
+    let cases: Vec<std::result::Result<Vec<u32>, ()>> =
+        vec![Ok(vec![999]), Ok(vec![]), Ok(vec![4242, 999]), Err(())];
+    for owners in cases {
+        let mut os = ProbeOs {
+            owners,
+            queried: Vec::new(),
+        };
+        let busy = probe.busy(&profile, &mut os, 4242);
+        assert_eq!(
+            busy.observation,
+            BusyObservation::Unknown(ProbeCategory::ListenerMismatch)
+        );
+        // The mismatch was caught by the pre-request check.
+        assert_eq!(os.queried.len(), 1);
+    }
+    assert!(recorder.requests().is_empty());
+    recorder.join();
+}
+
+#[test]
+fn proxy_environment_is_ignored() {
+    // Edition 2024 makes these unsafe; no other test in the crate reads
+    // them, and every agent in the crate disables environment proxies.
+    unsafe {
+        std::env::set_var("HTTP_PROXY", "http://127.0.0.1:1");
+        std::env::set_var("ALL_PROXY", "http://127.0.0.1:1");
+    }
+    let recorder = Recorder::start(vec![Scripted::json(200, json!({"running": 0}))]);
+    let profile = probe_profile(
+        &recorder.endpoint,
+        Some(busy_all_zero("/v1/requests", vec![vec!["running"]])),
+        None,
+    );
+    let probe = Probe::new(&profile).unwrap();
+    let mut os = ProbeOs::tracked();
+    let busy = probe.busy(&profile, &mut os, 4242);
+    unsafe {
+        std::env::remove_var("HTTP_PROXY");
+        std::env::remove_var("ALL_PROXY");
+    }
+    // The fixture was reached directly: a proxy at 127.0.0.1:1 would
+    // have refused the connection.
+    assert_eq!(busy.observation, BusyObservation::Idle);
+    recorder.join();
+}
+
+#[test]
+fn slow_server_cannot_extend_the_operation_deadline() {
+    let recorder = Recorder::start(vec![Scripted::stalling(200, Duration::from_millis(800))]);
+    let profile = probe_profile(
+        &recorder.endpoint,
+        Some(busy_all_zero("/v1/requests", vec![vec!["running"]])),
+        None,
+    );
+    let probe = Probe::new(&profile).unwrap().with_deadline(Duration::from_millis(300));
+    let mut os = ProbeOs::tracked();
+    let started = Instant::now();
+    let busy = probe.busy(&profile, &mut os, 4242);
+    let elapsed = started.elapsed();
+    // The caller's own clock ends the round; the stalled server cannot
+    // extend it, and the failure is a timeout, never idle.
+    assert_eq!(
+        busy.observation,
+        BusyObservation::Unknown(ProbeCategory::Timeout)
+    );
+    assert!(elapsed < Duration::from_millis(750), "round took {elapsed:?}");
+    recorder.join();
+}
+
+#[test]
+fn deadline_is_bounded_by_configuration() {
+    assert!(PROBE_DEADLINE <= MAX_PROBE_DEADLINE);
+    assert!(MAX_PROBE_DEADLINE <= Duration::from_secs(5));
+    let profile = valid_profile();
+    let probe = Probe::new(&profile).unwrap();
+    assert_eq!(probe.deadline(), PROBE_DEADLINE);
+    let probe = Probe::new(&profile).unwrap().with_deadline(Duration::from_secs(1));
+    assert_eq!(probe.deadline(), Duration::from_secs(1));
+    // Larger values are clamped; no round may exceed the hard maximum.
+    let probe = Probe::new(&profile).unwrap().with_deadline(Duration::from_secs(30));
+    assert_eq!(probe.deadline(), MAX_PROBE_DEADLINE);
+}
+
+#[test]
+fn non_local_or_malformed_endpoints_are_refused() {
+    for address in [
+        "example.com:80",
+        "http://127.0.0.1:8080",
+        "127.0.0.1:8080/x",
+        "user:pass@127.0.0.1:8080",
+        "127.0.0.1:0",
+        "",
+    ] {
+        let profile = probe_profile(address, None, None);
+        assert!(
+            Probe::new(&profile).is_err(),
+            "endpoint {address:?} must be refused"
+        );
+    }
+    // localhost normalizes to the loopback address and is accepted.
+    let profile = probe_profile("localhost:8080", None, None);
+    let probe = Probe::new(&profile).unwrap();
+    let mut os = ProbeOs::tracked();
+    let busy = probe.busy(&profile, &mut os, 4242);
+    assert_eq!(busy.diagnostic.endpoint, "127.0.0.1:8080");
+}
+
+#[test]
+fn probe_paths_with_injection_shapes_are_refused_without_a_request() {
+    let recorder = Recorder::start(Vec::new());
+    for path in [
+        "/a?b=c",
+        "/a#f",
+        "http://evil/x",
+        "//evil/x",
+        "/../x",
+        "/a%2fb",
+        "/a\\b",
+    ] {
+        let profile = probe_profile(
+            &recorder.endpoint,
+            Some(busy_all_zero(path, vec![vec!["running"]])),
+            None,
+        );
+        let probe = Probe::new(&profile).unwrap();
+        let mut os = ProbeOs::tracked();
+        let busy = probe.busy(&profile, &mut os, 4242);
+        assert_eq!(
+            busy.observation,
+            BusyObservation::Unknown(ProbeCategory::InvalidPath),
+            "path {path:?} must be refused"
+        );
+    }
+    assert!(recorder.requests().is_empty());
+    recorder.join();
+}
+
+#[test]
+fn diagnostics_carry_no_headers_bodies_or_tokens() {
+    let sealed = seal_value(&"SENTINEL-TOKEN-do-not-log").unwrap();
+    // A 401 whose body would scream if it were ever logged.
+    let recorder = Recorder::start(vec![Scripted::new(
+        401,
+        b"SENTINEL-BODY-secret-state".to_vec(),
+    )]);
+    let mut profile = probe_profile(
+        &recorder.endpoint,
+        Some(busy_all_zero("/v1/requests", vec![vec!["running"]])),
+        None,
+    );
+    profile.endpoint.as_mut().unwrap().sealed_bearer = Some(sealed);
+    let probe = Probe::new(&profile).unwrap();
+    let mut os = ProbeOs::tracked();
+    let busy = probe.busy(&profile, &mut os, 4242);
+    assert_eq!(
+        busy.observation,
+        BusyObservation::Unknown(ProbeCategory::HttpStatus)
+    );
+    let rendered = format!("{busy:?}");
+    assert!(!rendered.contains("SENTINEL-TOKEN"));
+    assert!(!rendered.contains("SENTINEL-BODY"));
+    assert!(!rendered.contains("Authorization"));
+    assert!(!rendered.contains("/v1/requests"), "the probe path must not leak");
+    recorder.join();
+}
+
+#[test]
+fn ready_http_status_maps_only_200_to_ready_and_5xx_to_not_ready() {
+    let recorder = Recorder::start(vec![
+        Scripted::new(200, b"ok".to_vec()),
+        Scripted::new(503, b"loading".to_vec()),
+        Scripted::new(500, b"boom".to_vec()),
+        Scripted::new(404, b"no".to_vec()),
+        Scripted::new(401, b"denied".to_vec()),
+        Scripted::new(429, b"slow".to_vec()),
+    ]);
+    let profile = probe_profile(
+        &recorder.endpoint,
+        None,
+        Some(ReadyProbe::HttpStatus {
+            path: "/health".into(),
+        }),
+    );
+    let probe = Probe::new(&profile).unwrap();
+    let mut os = ProbeOs::tracked();
+    assert_eq!(
+        probe.ready(&profile, &mut os, 4242).observation,
+        ReadyObservation::Ready
+    );
+    // A 5xx is the server explicitly reporting it cannot serve yet.
+    assert_eq!(
+        probe.ready(&profile, &mut os, 4242).observation,
+        ReadyObservation::NotReady
+    );
+    assert_eq!(
+        probe.ready(&profile, &mut os, 4242).observation,
+        ReadyObservation::NotReady
+    );
+    // Everything else says nothing about engine state.
+    for _ in 0..3 {
+        assert_eq!(
+            probe.ready(&profile, &mut os, 4242).observation,
+            ReadyObservation::Unknown(ProbeCategory::HttpStatus)
+        );
+    }
+    assert_eq!(recorder.requests().len(), 6);
+    recorder.join();
+}
+
+#[test]
+fn ready_json_equals_is_typed_and_exact() {
+    let recorder = Recorder::start(vec![
+        // Right type, right value.
+        Scripted::json(200, json!({"ready": {"count": 42}})),
+        // Right type, wrong value.
+        Scripted::json(200, json!({"ready": {"count": 43}})),
+        // A JSON float is not an integer, however it looks.
+        Scripted::json(200, json!({"ready": {"count": 42.0}})),
+        // A string is not a number.
+        Scripted::json(200, json!({"ready": {"count": "42"}})),
+        // Absent key.
+        Scripted::json(200, json!({"ready": {}})),
+    ]);
+    let profile = probe_profile(
+        &recorder.endpoint,
+        None,
+        Some(ReadyProbe::JsonEquals {
+            path: "/ready".into(),
+            field: vec!["ready".into(), "count".into()],
+            expected: ProbeValue::Int(42),
+        }),
+    );
+    let probe = Probe::new(&profile).unwrap();
+    let mut os = ProbeOs::tracked();
+    assert_eq!(
+        probe.ready(&profile, &mut os, 4242).observation,
+        ReadyObservation::Ready
+    );
+    assert_eq!(
+        probe.ready(&profile, &mut os, 4242).observation,
+        ReadyObservation::NotReady
+    );
+    assert_eq!(
+        probe.ready(&profile, &mut os, 4242).observation,
+        ReadyObservation::Unknown(ProbeCategory::InvalidField)
+    );
+    assert_eq!(
+        probe.ready(&profile, &mut os, 4242).observation,
+        ReadyObservation::Unknown(ProbeCategory::InvalidField)
+    );
+    assert_eq!(
+        probe.ready(&profile, &mut os, 4242).observation,
+        ReadyObservation::Unknown(ProbeCategory::MissingField)
+    );
+    recorder.join();
+}
+
+#[test]
+fn ready_json_equals_bool_and_text_are_exact() {
+    let recorder = Recorder::start(vec![
+        Scripted::json(200, json!({"status": true})),
+        Scripted::json(200, json!({"status": false})),
+        Scripted::json(200, json!({"status": "ok"})),
+        Scripted::json(200, json!({"status": "busy"})),
+        // A boolean is not a number, however it looks.
+        Scripted::json(200, json!({"status": true})),
+    ]);
+    let bool_profile = probe_profile(
+        &recorder.endpoint,
+        None,
+        Some(ReadyProbe::JsonEquals {
+            path: "/s".into(),
+            field: vec!["status".into()],
+            expected: ProbeValue::Bool(true),
+        }),
+    );
+    let text_profile = probe_profile(
+        &recorder.endpoint,
+        None,
+        Some(ReadyProbe::JsonEquals {
+            path: "/s".into(),
+            field: vec!["status".into()],
+            expected: ProbeValue::Text("ok".into()),
+        }),
+    );
+    let num_profile = probe_profile(
+        &recorder.endpoint,
+        None,
+        Some(ReadyProbe::JsonEquals {
+            path: "/s".into(),
+            field: vec!["status".into()],
+            expected: ProbeValue::Int(1),
+        }),
+    );
+    let mut os = ProbeOs::tracked();
+    let probe = Probe::new(&bool_profile).unwrap();
+    assert_eq!(
+        probe.ready(&bool_profile, &mut os, 4242).observation,
+        ReadyObservation::Ready
+    );
+    assert_eq!(
+        probe.ready(&bool_profile, &mut os, 4242).observation,
+        ReadyObservation::NotReady
+    );
+    let probe = Probe::new(&text_profile).unwrap();
+    assert_eq!(
+        probe.ready(&text_profile, &mut os, 4242).observation,
+        ReadyObservation::Ready
+    );
+    assert_eq!(
+        probe.ready(&text_profile, &mut os, 4242).observation,
+        ReadyObservation::NotReady
+    );
+    let probe = Probe::new(&num_profile).unwrap();
+    assert_eq!(
+        probe.ready(&num_profile, &mut os, 4242).observation,
+        ReadyObservation::Unknown(ProbeCategory::InvalidField)
+    );
+    recorder.join();
+}
+
+#[test]
+fn ready_json_equals_malformed_payload_is_unknown() {
+    let recorder = Recorder::start(vec![Scripted::new(200, b"{oops".to_vec())]);
+    let profile = probe_profile(
+        &recorder.endpoint,
+        None,
+        Some(ReadyProbe::JsonEquals {
+            path: "/ready".into(),
+            field: vec!["count".into()],
+            expected: ProbeValue::Int(42),
+        }),
+    );
+    let probe = Probe::new(&profile).unwrap();
+    let mut os = ProbeOs::tracked();
+    assert_eq!(
+        probe.ready(&profile, &mut os, 4242).observation,
+        ReadyObservation::Unknown(ProbeCategory::MalformedPayload)
+    );
+    recorder.join();
 }

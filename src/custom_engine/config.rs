@@ -365,7 +365,7 @@ fn validate_endpoint(endpoint: &Endpoint) -> Result<()> {
 
 /// Request path rules: one leading `/`, no scheme, authority, query,
 /// fragment, backslashes, controls, `.`/`..` segments or percent escapes.
-fn validate_probe_path(value: &str) -> Result<()> {
+pub(super) fn validate_probe_path(value: &str) -> Result<()> {
     if value.chars().count() > MAX_PROBE_PATH_CHARS {
         bail!("Probe path is too long");
     }
