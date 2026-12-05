@@ -326,10 +326,11 @@ fn validate_local_path(value: &str, field: &str, extensions: Option<&[&str]>) ->
         let Some(extension) = tail.rsplit_once('.').map(|(_, extension)| extension) else {
             bail!("{field} has no file extension");
         };
-        if !extensions
-            .iter()
-            .any(|allowed| allowed.trim_start_matches('.').eq_ignore_ascii_case(extension))
-        {
+        if !extensions.iter().any(|allowed| {
+            allowed
+                .trim_start_matches('.')
+                .eq_ignore_ascii_case(extension)
+        }) {
             bail!("{field} must use one of the supported extensions");
         }
     }

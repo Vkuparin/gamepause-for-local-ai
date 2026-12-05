@@ -17,7 +17,7 @@ pub use config::{
 pub use native::WindowsEngineOs;
 pub use presets::PresetTemplate;
 pub use target::{
-    Captured, Candidate, Confirmation, EngineOs, Helper, HelperState, Observation, StopResult,
+    Candidate, Captured, Confirmation, EngineOs, Helper, HelperState, Observation, StopResult,
     capture_target, classify, confirm_gone, confirm_stop, same_instance, scan_name, stop_target,
 };
 

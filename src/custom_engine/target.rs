@@ -200,9 +200,9 @@ pub fn capture_target<O: EngineOs + ?Sized>(
 ) -> Result<Option<Captured>> {
     match os.observe(&profile.target_exe)? {
         Observation::One(found) => {
-            let launch = os.launch_details(&found).context(
-                "The instance's start details are unreadable; it was left running",
-            )?;
+            let launch = os
+                .launch_details(&found)
+                .context("The instance's start details are unreadable; it was left running")?;
             Ok(Some(Captured { found, launch }))
         }
         Observation::Absent => Ok(None),
@@ -249,10 +249,7 @@ pub fn stop_target<O: EngineOs + ?Sized>(
         .as_ref()
         .context("No stop method is configured")?;
     match stop {
-        StopMethod::Command {
-            path,
-            working_dir,
-        } => {
+        StopMethod::Command { path, working_dir } => {
             let helper = os.start_stop_command(path, working_dir.as_deref())?;
             Ok(StopResult::CommandIssued(helper))
         }
@@ -289,9 +286,9 @@ pub fn confirm_stop<O: EngineOs + ?Sized>(
             "The stop command exited cleanly but the engine is still running; recovery is \
              retained"
         ),
-        Observation::One(_) => bail!(
-            "A different instance now holds the engine path; recovery is retained"
-        ),
+        Observation::One(_) => {
+            bail!("A different instance now holds the engine path; recovery is retained")
+        }
         Observation::Ambiguous(instances) => bail!(
             "{} processes match the engine after the stop command; recovery is retained",
             instances.len()
@@ -306,10 +303,7 @@ pub fn confirm_stop<O: EngineOs + ?Sized>(
 /// Confirm a termination dispatch with a later bounded check: the exact
 /// captured instance must be gone. A live instance, a reused pid or an
 /// unprovable check all hold recovery.
-pub fn confirm_gone<O: EngineOs + ?Sized>(
-    os: &mut O,
-    captured: &Captured,
-) -> Result<Confirmation> {
+pub fn confirm_gone<O: EngineOs + ?Sized>(os: &mut O, captured: &Captured) -> Result<Confirmation> {
     if os.alive(&captured.found)? {
         return Ok(Confirmation::Running);
     }

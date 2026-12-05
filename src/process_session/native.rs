@@ -10,6 +10,7 @@ use windows_sys::Win32::{
         ERROR_PATH_NOT_FOUND, FILETIME, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
         WAIT_OBJECT_0,
     },
+    Networking::WinSock::AF_INET,
     Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, CreateFileW, GetFileInformationByHandle},
     System::{
         Diagnostics::{
@@ -30,7 +31,6 @@ use windows_sys::Win32::{
             TerminateProcess, WaitForSingleObject,
         },
     },
-    Networking::WinSock::AF_INET,
     UI::WindowsAndMessaging::{
         EnumWindows, GetWindowThreadProcessId, PostMessageW, SW_SHOWMINNOACTIVE, WM_CLOSE,
     },

@@ -669,10 +669,17 @@ fn classify_separates_instances_by_file_identity() {
         identity,
     };
     // The configured file itself is the only match.
-    let one = classify(configured, Some(identity), &[candidate(configured, Some(identity))]);
+    let one = classify(
+        configured,
+        Some(identity),
+        &[candidate(configured, Some(identity))],
+    );
     assert_eq!(one, Observation::One(fixture_found(100, 555, configured)));
     // Nothing running: absence.
-    assert_eq!(classify(configured, Some(identity), &[]), Observation::Absent);
+    assert_eq!(
+        classify(configured, Some(identity), &[]),
+        Observation::Absent
+    );
     // Same name in another directory, different file: ignored, not ambiguous.
     let ignored = classify(
         configured,
@@ -692,7 +699,11 @@ fn classify_separates_instances_by_file_identity() {
     );
     assert!(matches!(aliased, Observation::Ambiguous(_)));
     // Same path, replaced file: a conflict, never silently ignored.
-    let replaced = classify(configured, Some(identity), &[candidate(configured, Some((7, 999)))]);
+    let replaced = classify(
+        configured,
+        Some(identity),
+        &[candidate(configured, Some((7, 999)))],
+    );
     assert!(matches!(replaced, Observation::Unknown(_)));
     // Unreadable identity at the configured path: unknown, not absence.
     let unreadable = classify(configured, Some(identity), &[candidate(configured, None)]);
@@ -700,7 +711,10 @@ fn classify_separates_instances_by_file_identity() {
     // Configured file gone but one process still running from it: that
     // instance is still the engine, and still stoppable.
     let orphan = classify(configured, None, &[candidate(configured, Some((7, 9)))]);
-    assert_eq!(orphan, Observation::One(fixture_found(100, 555, configured)));
+    assert_eq!(
+        orphan,
+        Observation::One(fixture_found(100, 555, configured))
+    );
 }
 
 #[test]
@@ -819,9 +833,15 @@ fn terminate_dispatch_only_touches_the_captured_instance() {
     assert_eq!(os.terminated[0].1, Some(launch));
     // Dispatch never waits: absence is confirmed later, and only then.
     os.alive_result = Ok(true);
-    assert_eq!(confirm_gone(&mut os, &captured).unwrap(), Confirmation::Running);
+    assert_eq!(
+        confirm_gone(&mut os, &captured).unwrap(),
+        Confirmation::Running
+    );
     os.alive_result = Ok(false);
-    assert_eq!(confirm_gone(&mut os, &captured).unwrap(), Confirmation::Stopped);
+    assert_eq!(
+        confirm_gone(&mut os, &captured).unwrap(),
+        Confirmation::Stopped
+    );
 }
 
 #[test]
@@ -929,10 +949,8 @@ struct FixtureDir(PathBuf);
 
 impl FixtureDir {
     fn new(label: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "gamepause-boundary-{}-{label}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("gamepause-boundary-{}-{label}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
@@ -952,7 +970,11 @@ impl Drop for FixtureDir {
 
 fn spawn_fixture(engine: &Path, abort: &Path) -> u32 {
     Command::new(engine)
-        .args(["--ignored", "--exact", "custom_engine::tests::fixture_child"])
+        .args([
+            "--ignored",
+            "--exact",
+            "custom_engine::tests::fixture_child",
+        ])
         .env("GAMEPAUSE_FIXTURE_ABORT", abort)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
