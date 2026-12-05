@@ -279,9 +279,11 @@ impl Probe {
         };
         let (path, expectation) = match ready {
             ReadyProbe::HttpStatus { path } => (path.as_str(), None),
-            ReadyProbe::JsonEquals { path, field, expected } => {
-                (path.as_str(), Some((field.as_slice(), expected)))
-            }
+            ReadyProbe::JsonEquals {
+                path,
+                field,
+                expected,
+            } => (path.as_str(), Some((field.as_slice(), expected))),
         };
         match self.round(profile, path, os, expected_pid) {
             Round::Body(body) => {

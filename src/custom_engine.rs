@@ -25,7 +25,7 @@ pub use launch::{
 pub use native::{WindowsEngineOs, resolve_plan};
 pub use presets::PresetTemplate;
 pub use probe::{
-    MAX_PROBE_DEADLINE, MAX_PROBE_RESPONSE_BYTES, PROBE_DEADLINE, BusyCheck, BusyObservation,
+    BusyCheck, BusyObservation, MAX_PROBE_DEADLINE, MAX_PROBE_RESPONSE_BYTES, PROBE_DEADLINE,
     Probe, ProbeCategory, ProbeKind, ProbeObservation, ReadyCheck, ReadyObservation,
 };
 pub use target::{

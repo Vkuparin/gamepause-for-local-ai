@@ -1778,7 +1778,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::probe::{
-    MAX_PROBE_DEADLINE, MAX_PROBE_RESPONSE_BYTES, PROBE_DEADLINE, BusyObservation, Probe,
+    BusyObservation, MAX_PROBE_DEADLINE, MAX_PROBE_RESPONSE_BYTES, PROBE_DEADLINE, Probe,
     ProbeCategory, ProbeKind, ReadyObservation,
 };
 use super::target::{EngineOs, Helper, HelperState, Observation};
@@ -1846,8 +1846,13 @@ struct Recorder {
 impl Recorder {
     fn start(script: Vec<Scripted>) -> Recorder {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-        let endpoint = format!("127.0.0.1:{}", listener.local_addr().expect("address").port());
-        listener.set_nonblocking(true).expect("nonblocking listener");
+        let endpoint = format!(
+            "127.0.0.1:{}",
+            listener.local_addr().expect("address").port()
+        );
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
         let requests: Arc<Mutex<Vec<RecordedRequest>>> = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&requests);
         let handle = std::thread::spawn(move || {
@@ -2008,10 +2013,7 @@ impl EngineOs for ProbeOs {
     ) -> anyhow::Result<Helper> {
         unimplemented!("a probe never starts stop commands");
     }
-    fn start_launcher(
-        &mut self,
-        _plan: &LauncherPlan,
-    ) -> anyhow::Result<(Helper, LaunchReceipt)> {
+    fn start_launcher(&mut self, _plan: &LauncherPlan) -> anyhow::Result<(Helper, LaunchReceipt)> {
         unimplemented!("a probe never starts launchers");
     }
     fn helper_exited(&mut self, _helper: &Helper) -> anyhow::Result<HelperState> {
@@ -2128,10 +2130,7 @@ fn busy_all_zero_is_idle_with_exactly_one_request() {
 
 #[test]
 fn busy_nested_all_zero_is_idle() {
-    let recorder = Recorder::start(vec![Scripted::json(
-        200,
-        json!({"metrics": {"queued": 0}}),
-    )]);
+    let recorder = Recorder::start(vec![Scripted::json(200, json!({"metrics": {"queued": 0}}))]);
     let profile = probe_profile(
         &recorder.endpoint,
         Some(busy_all_zero("/metrics", vec![vec!["metrics", "queued"]])),
@@ -2139,7 +2138,10 @@ fn busy_nested_all_zero_is_idle() {
     );
     let probe = Probe::new(&profile).unwrap();
     let mut os = ProbeOs::tracked();
-    assert_eq!(probe.busy(&profile, &mut os, 4242).observation, BusyObservation::Idle);
+    assert_eq!(
+        probe.busy(&profile, &mut os, 4242).observation,
+        BusyObservation::Idle
+    );
     recorder.join();
 }
 
@@ -2309,7 +2311,10 @@ fn bearer_is_sent_from_the_sealed_value_only() {
     profile.endpoint.as_mut().unwrap().sealed_bearer = Some(sealed);
     let probe = Probe::new(&profile).unwrap();
     let mut os = ProbeOs::tracked();
-    assert_eq!(probe.busy(&profile, &mut os, 4242).observation, BusyObservation::Idle);
+    assert_eq!(
+        probe.busy(&profile, &mut os, 4242).observation,
+        BusyObservation::Idle
+    );
     let requests = recorder.requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(
@@ -2332,7 +2337,10 @@ fn bearer_with_control_characters_is_refused_without_a_request() {
     let probe = Probe::new(&profile).unwrap();
     let mut os = ProbeOs::tracked();
     let busy = probe.busy(&profile, &mut os, 4242);
-    assert_eq!(busy.observation, BusyObservation::Unknown(ProbeCategory::Bearer));
+    assert_eq!(
+        busy.observation,
+        BusyObservation::Unknown(ProbeCategory::Bearer)
+    );
     // Refused before the request: nothing reached the listener.
     assert!(recorder.requests().is_empty());
     recorder.join();
@@ -2403,7 +2411,9 @@ fn slow_server_cannot_extend_the_operation_deadline() {
         Some(busy_all_zero("/v1/requests", vec![vec!["running"]])),
         None,
     );
-    let probe = Probe::new(&profile).unwrap().with_deadline(Duration::from_millis(300));
+    let probe = Probe::new(&profile)
+        .unwrap()
+        .with_deadline(Duration::from_millis(300));
     let mut os = ProbeOs::tracked();
     let started = Instant::now();
     let busy = probe.busy(&profile, &mut os, 4242);
@@ -2414,7 +2424,10 @@ fn slow_server_cannot_extend_the_operation_deadline() {
         busy.observation,
         BusyObservation::Unknown(ProbeCategory::Timeout)
     );
-    assert!(elapsed < Duration::from_millis(750), "round took {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_millis(750),
+        "round took {elapsed:?}"
+    );
     recorder.join();
 }
 
@@ -2425,10 +2438,14 @@ fn deadline_is_bounded_by_configuration() {
     let profile = valid_profile();
     let probe = Probe::new(&profile).unwrap();
     assert_eq!(probe.deadline(), PROBE_DEADLINE);
-    let probe = Probe::new(&profile).unwrap().with_deadline(Duration::from_secs(1));
+    let probe = Probe::new(&profile)
+        .unwrap()
+        .with_deadline(Duration::from_secs(1));
     assert_eq!(probe.deadline(), Duration::from_secs(1));
     // Larger values are clamped; no round may exceed the hard maximum.
-    let probe = Probe::new(&profile).unwrap().with_deadline(Duration::from_secs(30));
+    let probe = Probe::new(&profile)
+        .unwrap()
+        .with_deadline(Duration::from_secs(30));
     assert_eq!(probe.deadline(), MAX_PROBE_DEADLINE);
 }
 
@@ -2511,7 +2528,10 @@ fn diagnostics_carry_no_headers_bodies_or_tokens() {
     assert!(!rendered.contains("SENTINEL-TOKEN"));
     assert!(!rendered.contains("SENTINEL-BODY"));
     assert!(!rendered.contains("Authorization"));
-    assert!(!rendered.contains("/v1/requests"), "the probe path must not leak");
+    assert!(
+        !rendered.contains("/v1/requests"),
+        "the probe path must not leak"
+    );
     recorder.join();
 }
 
