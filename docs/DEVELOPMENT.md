@@ -2,7 +2,7 @@
 
 ## Build and checks
 
-Windows x64, Rust 1.99.0 via rustup, Visual Studio C++ Build Tools, and the Windows SDK are required. The toolchain and dependency lockfile are committed.
+Windows x64, Rust 1.100.1 via rustup, Visual Studio C++ Build Tools, and the Windows SDK are required. The toolchain and dependency lockfile are committed.
 
 ```powershell
 cargo test --locked
