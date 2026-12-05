@@ -160,7 +160,10 @@ fn invalid_target_paths_are_rejected() {
         ("no extension", r"C:\AI\basalt\bin\basalt"),
         ("trailing separator", r"C:\AI\basalt.exe\"),
         ("shell target", r"C:\Windows\System32\cmd.exe"),
-        ("powershell target", r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+        (
+            "powershell target",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        ),
         ("pwsh target", r"C:\Program Files\PowerShell\7\pwsh.exe"),
         ("bash target", r"C:\Program Files\Git\bin\bash.exe"),
         ("wsl target", r"C:\Windows\System32\wsl.exe"),
@@ -168,7 +171,10 @@ fn invalid_target_paths_are_rejected() {
         ("node target", r"C:\Program Files\nodejs\node.exe"),
         ("service host", r"C:\Windows\System32\svchost.exe"),
         ("self target", r"C:\Program Files\GamePause\GamePause.exe"),
-        ("self cli target", r"C:\Program Files\GamePause\GamePauseCli.exe"),
+        (
+            "self cli target",
+            r"C:\Program Files\GamePause\GamePauseCli.exe",
+        ),
         ("embedded nul", "C:\\AI\u{0}basalt.exe"),
         ("newline", "C:\\AI\nbasalt.exe"),
         ("dot segment", r"C:\AI\..\bin\basalt.exe"),
@@ -209,7 +215,10 @@ fn launcher_and_stop_rules() {
             path: stop_path.into(),
             working_dir: None,
         });
-        assert!(profile.validate().is_err(), "stop {stop_path:?} equals launcher");
+        assert!(
+            profile.validate().is_err(),
+            "stop {stop_path:?} equals launcher"
+        );
     }
     // A different script with the same name is fine.
     let mut profile = valid_profile();
@@ -258,20 +267,30 @@ fn endpoint_rules() {
     for address in invalid {
         let mut profile = valid_profile();
         profile.endpoint.as_mut().unwrap().address = address.into();
-        assert!(profile.validate().is_err(), "endpoint {address:?} must be rejected");
+        assert!(
+            profile.validate().is_err(),
+            "endpoint {address:?} must be rejected"
+        );
     }
     for address in ["localhost:8080", "127.0.0.1:1", "localhost:65535"] {
         let mut profile = valid_profile();
         profile.endpoint.as_mut().unwrap().address = address.into();
-        profile.validate().unwrap_or_else(|e| panic!("{address} rejected: {e}"));
+        profile
+            .validate()
+            .unwrap_or_else(|e| panic!("{address} rejected: {e}"));
     }
 }
 
 #[test]
 fn sealed_bearer_format_and_redaction() {
     // Format rules: even-length hex, bounded length.
-    let invalid: Vec<String> =
-        vec!["".into(), "abc".into(), "zz".into(), "0x1f".into(), "a".repeat(4098)];
+    let invalid: Vec<String> = vec![
+        "".into(),
+        "abc".into(),
+        "zz".into(),
+        "0x1f".into(),
+        "a".repeat(4098),
+    ];
     for sealed in invalid {
         let mut profile = valid_profile();
         profile.endpoint.as_mut().unwrap().sealed_bearer = Some(sealed.clone());
@@ -296,7 +315,10 @@ fn sealed_bearer_format_and_redaction() {
     let mut profile = valid_profile();
     profile.endpoint.as_mut().unwrap().sealed_bearer = Some("SENSITIVE-not-hex".into());
     let error = profile.validate().unwrap_err().to_string();
-    assert!(!error.contains("SENSITIVE"), "sealed data leaked into error: {error}");
+    assert!(
+        !error.contains("SENSITIVE"),
+        "sealed data leaked into error: {error}"
+    );
 }
 
 #[test]
@@ -320,10 +342,16 @@ fn probe_paths_reject_dangerous_forms() {
             path: path.into(),
             fields: vec![vec!["running".into()]],
         });
-        assert!(profile.validate().is_err(), "probe path {path:?} must be rejected");
+        assert!(
+            profile.validate().is_err(),
+            "probe path {path:?} must be rejected"
+        );
         let mut profile = valid_profile();
         profile.ready = Some(ReadyProbe::HttpStatus { path: path.into() });
-        assert!(profile.validate().is_err(), "ready path {path:?} must be rejected");
+        assert!(
+            profile.validate().is_err(),
+            "ready path {path:?} must be rejected"
+        );
     }
     for path in ["/", "/v1/requests", "/health", "/v1/my path"] {
         let mut profile = valid_profile();
@@ -331,7 +359,9 @@ fn probe_paths_reject_dangerous_forms() {
             path: path.into(),
             fields: vec![vec!["running".into()]],
         });
-        profile.validate().unwrap_or_else(|e| panic!("{path} rejected: {e}"));
+        profile
+            .validate()
+            .unwrap_or_else(|e| panic!("{path} rejected: {e}"));
     }
 }
 
@@ -395,7 +425,10 @@ fn timeouts_are_bounded() {
         let mut profile = valid_profile();
         profile.startup_timeout_secs = startup;
         profile.stop_timeout_secs = stop;
-        assert!(profile.validate().is_err(), "{startup}/{stop} must be rejected");
+        assert!(
+            profile.validate().is_err(),
+            "{startup}/{stop} must be rejected"
+        );
     }
     for (startup, stop) in [(10, 1), (900, 60), (180, 15)] {
         let mut profile = valid_profile();

@@ -80,7 +80,9 @@ pub enum BusyProbe {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReadyProbe {
-    HttpStatus { path: String },
+    HttpStatus {
+        path: String,
+    },
     JsonEquals {
         path: String,
         field: Vec<String>,
@@ -185,8 +187,12 @@ const FORBIDDEN_TARGET_NAMES: &[&str] = &[
     "gamepausecli.exe",
 ];
 /// Launch and stop helpers get the same WSL and self-targeting refusals.
-const FORBIDDEN_HELPER_NAMES: &[&str] =
-    &["wsl.exe", "wslhost.exe", "gamepause.exe", "gamepausecli.exe"];
+const FORBIDDEN_HELPER_NAMES: &[&str] = &[
+    "wsl.exe",
+    "wslhost.exe",
+    "gamepause.exe",
+    "gamepausecli.exe",
+];
 
 impl CustomProfile {
     /// Structural rules for a profile saved in settings. File existence is
@@ -202,7 +208,11 @@ impl CustomProfile {
                  interpreter, service host or GamePause binary"
             );
         }
-        validate_local_path(&self.launcher.path, "Startup script", Some(LAUNCH_EXTENSIONS))?;
+        validate_local_path(
+            &self.launcher.path,
+            "Startup script",
+            Some(LAUNCH_EXTENSIONS),
+        )?;
         if forbidden_name(&self.launcher.path, FORBIDDEN_HELPER_NAMES) {
             bail!("Startup script must not target WSL or GamePause");
         }
@@ -210,10 +220,7 @@ impl CustomProfile {
             validate_local_path(dir, "Startup working directory", None)?;
         }
         match &self.stop {
-            Some(StopMethod::Command {
-                path,
-                working_dir,
-            }) => {
+            Some(StopMethod::Command { path, working_dir }) => {
                 validate_local_path(path, "Stop script", Some(LAUNCH_EXTENSIONS))?;
                 if forbidden_name(path, FORBIDDEN_HELPER_NAMES) {
                     bail!("Stop script must not target WSL or GamePause");
@@ -331,9 +338,7 @@ fn validate_local_path(value: &str, field: &str, extensions: Option<&[&str]>) ->
 
 fn forbidden_name(path: &str, names: &[&str]) -> bool {
     let tail = path.rsplit(['\\', '/']).next().unwrap_or_default();
-    names
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case(tail))
+    names.iter().any(|name| name.eq_ignore_ascii_case(tail))
 }
 
 fn validate_endpoint(endpoint: &Endpoint) -> Result<()> {
