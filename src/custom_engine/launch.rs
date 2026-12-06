@@ -188,10 +188,7 @@ pub fn build_command(plan: &LauncherPlan) -> Result<(PathBuf, String)> {
     // the command line uses the ordinary spelling (see command_line_path).
     let launcher_arg = command_line_path(&plan.launcher);
     match plan.kind {
-        LauncherKind::Executable => Ok((
-            plan.launcher.clone(),
-            format!("\"{launcher_arg}\""),
-        )),
+        LauncherKind::Executable => Ok((plan.launcher.clone(), format!("\"{launcher_arg}\""))),
         LauncherKind::Batch | LauncherKind::CommandScript => {
             let cmd = plan
                 .interpreter
@@ -219,7 +216,10 @@ pub fn build_command(plan: &LauncherPlan) -> Result<(PathBuf, String)> {
             // the machine policy decides, and the path is only quoted.
             Ok((
                 powershell.clone(),
-                format!("\"{}\" -NoProfile -File \"{launcher_arg}\"", powershell.display()),
+                format!(
+                    "\"{}\" -NoProfile -File \"{launcher_arg}\"",
+                    powershell.display()
+                ),
             ))
         }
     }

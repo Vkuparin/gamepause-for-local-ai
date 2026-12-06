@@ -74,14 +74,14 @@ impl<L: Runtime, O: Runtime> Runtime for Router<L, O> {
                     restore_complete: entry.restore_complete,
                 }
             }
-            Kind::Process | Kind::Hermes => bail!("{UNROUTED}"),
+            Kind::Process | Kind::Hermes | Kind::Custom => bail!("{UNROUTED}"),
         })
     }
     fn validate(&self, entry: &Entry<Self::Payload>, games: &[Game]) -> Result<()> {
         match entry.binding.kind {
             Kind::LMStudio => self.lm.validate(&lm_entry(entry)?, games),
             Kind::Ollama => self.ollama.validate(&ollama_entry(entry)?, games),
-            Kind::Process | Kind::Hermes => bail!("{UNROUTED}"),
+            Kind::Process | Kind::Hermes | Kind::Custom => bail!("{UNROUTED}"),
         }
     }
     fn validate_transition(&self, original: &Self::Payload, updated: &Self::Payload) -> Result<()> {
@@ -121,14 +121,14 @@ impl<L: Runtime, O: Runtime> Runtime for Router<L, O> {
             Kind::Ollama => {
                 ollama_entry(entry).is_ok_and(|entry| self.ollama.can_continue(&entry, intent))
             }
-            Kind::Process | Kind::Hermes => false,
+            Kind::Process | Kind::Hermes | Kind::Custom => false,
         }
     }
     fn retry(&self, binding: &Binding) {
         match binding.kind {
             Kind::LMStudio => self.lm.retry(binding),
             Kind::Ollama => self.ollama.retry(binding),
-            Kind::Process | Kind::Hermes => (),
+            Kind::Process | Kind::Hermes | Kind::Custom => (),
         }
     }
     fn note(&self, payload: &Self::Payload) -> String {
@@ -157,7 +157,7 @@ impl<L: Runtime, O: Runtime> Runtime for Router<L, O> {
                     Routed::Ollama(planned.work),
                 )
             }
-            Kind::Process | Kind::Hermes => bail!("{UNROUTED}"),
+            Kind::Process | Kind::Hermes | Kind::Custom => bail!("{UNROUTED}"),
         };
         Ok(Planned {
             checkpoint,
@@ -592,7 +592,7 @@ impl<B: Backend> Providers<'_, B> {
                         Kind::LMStudio => Guarantee::CapturedConfiguration,
                         Kind::Ollama => Guarantee::SupportedFields,
                         Kind::Hermes => Guarantee::SupportedFields,
-                        Kind::Process => Guarantee::ProcessRelaunch,
+                        Kind::Process | Kind::Custom => Guarantee::ProcessRelaunch,
                     },
                 })
             })

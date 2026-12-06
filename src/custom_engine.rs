@@ -12,7 +12,13 @@ mod launch;
 mod native;
 mod presets;
 mod probe;
+mod session;
 mod target;
+
+/// Control route marker for custom engines. A custom provider's binding uses
+/// this route for both `endpoint` and `configured_endpoint`; the real control
+/// addresses live in the profile, not in a single shared route.
+pub const ROUTE: &str = "local-custom";
 
 pub use config::{
     BusyProbe, CustomProfile, Endpoint, Launcher, Preset, ProbeValue, ReadyProbe, StopMethod,
@@ -28,6 +34,7 @@ pub use probe::{
     BusyCheck, BusyObservation, MAX_PROBE_DEADLINE, MAX_PROBE_RESPONSE_BYTES, PROBE_DEADLINE,
     Probe, ProbeCategory, ProbeKind, ProbeObservation, ReadyCheck, ReadyObservation,
 };
+pub use session::{Adapter, ClaimBoundary, NoClaims, Receipt, Replacement, Snapshot, Stage, Work};
 pub use target::{
     Candidate, Captured, Confirmation, EngineOs, Helper, HelperState, Observation, StopResult,
     capture_target, classify, confirm_gone, confirm_stop, same_instance, scan_name, stop_target,

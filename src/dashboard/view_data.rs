@@ -165,7 +165,7 @@ fn app_running(s: &Shared, kind: crate::provider::Kind) -> bool {
     match kind {
         crate::provider::Kind::LMStudio => s.lm_running,
         crate::provider::Kind::Ollama => s.ollama_running,
-        crate::provider::Kind::Process => true,
+        crate::provider::Kind::Process | crate::provider::Kind::Custom => true,
         crate::provider::Kind::Hermes => s.hermes_running,
     }
 }
@@ -185,7 +185,7 @@ fn listed(s: &Shared, provider: &crate::config::Provider) -> bool {
                         && report.note != crate::ollama_session::NOT_RUNNING
                 })
         }
-        Kind::Process => true,
+        Kind::Process | Kind::Custom => true,
         Kind::Hermes => s.hermes_installed || s.hermes_running || s.provider_pending(Kind::Hermes),
     }
 }

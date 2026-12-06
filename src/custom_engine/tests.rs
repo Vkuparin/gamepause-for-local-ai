@@ -2754,3 +2754,520 @@ fn ready_json_equals_malformed_payload_is_unknown() {
     );
     recorder.join();
 }
+
+// ===================================================================
+// Ticket-05: the checkpointed custom-engine session adapter.
+// ===================================================================
+use super::session::{PAYLOAD_VERSION, VERSION};
+use super::{Adapter, ClaimBoundary, NoClaims, Receipt, Replacement, Snapshot, Stage};
+use crate::coordinator::Runtime;
+use crate::process_session::seal;
+use crate::provider::{Guarantee, Kind};
+use crate::recovery::{Binding, Entry, Intent};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// A custom-engine binding that satisfies [`Adapter::new`]'s checks: the fixed
+/// route, the payload version and the process-relaunch guarantee.
+fn custom_binding() -> Binding {
+    Binding {
+        id: "custom-fixture".into(),
+        kind: Kind::Custom,
+        endpoint: super::ROUTE.into(),
+        configured_endpoint: super::ROUTE.into(),
+        payload_version: PAYLOAD_VERSION,
+        guarantee: Guarantee::ProcessRelaunch,
+    }
+}
+
+/// A profile with a local endpoint but no probes, so the busy gate resolves to
+/// Unmonitored without any HTTP traffic.
+fn unmonitored_profile() -> CustomProfile {
+    let mut profile = profile_with(StopMethod::Terminate);
+    profile.endpoint = Some(Endpoint {
+        address: "127.0.0.1:8188".into(),
+        sealed_bearer: None,
+    });
+    profile
+}
+
+/// A synthetic snapshot whose sealed fields are valid hex stand-ins. Only
+/// structural validation is under test here, so no DPAPI sealing is needed.
+fn synthetic_snapshot(stage: Stage) -> Snapshot {
+    let hex = "ab".repeat(32);
+    let absent = stage == Stage::Absent;
+    Snapshot {
+        version: VERSION,
+        provider_id: "custom-fixture".into(),
+        target_exe: r"C:\AI\engine\engine.exe".into(),
+        sealed_profile: hex.clone(),
+        original_pid: if absent { 0 } else { 4242 },
+        original_created_at: if absent { 0 } else { 7 },
+        sealed_launch: if absent { String::new() } else { hex.clone() },
+        sealed_stop: hex.clone(),
+        sealed_evidence: hex,
+        launch_receipt: None,
+        replacement: None,
+        stage,
+        pause_complete: false,
+    }
+}
+
+/// A claim boundary that counts acquisitions so a test can assert ownership
+/// was (or was not) taken before capture touched anything.
+struct RecordingClaims {
+    calls: Arc<AtomicUsize>,
+}
+impl ClaimBoundary for RecordingClaims {
+    fn claim(&self, _binding: &Binding) -> anyhow::Result<()> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[test]
+fn adapter_new_rejects_a_binding_that_is_not_the_custom_route() {
+    // Wrong guarantee.
+    let mut binding = custom_binding();
+    binding.guarantee = Guarantee::MonitorOnly;
+    assert!(
+        Adapter::new(
+            FakeOs::new(),
+            binding,
+            unmonitored_profile(),
+            Box::new(NoClaims)
+        )
+        .is_err()
+    );
+
+    // Wrong payload version.
+    let mut binding = custom_binding();
+    binding.payload_version = PAYLOAD_VERSION + 1;
+    assert!(
+        Adapter::new(
+            FakeOs::new(),
+            binding,
+            unmonitored_profile(),
+            Box::new(NoClaims)
+        )
+        .is_err()
+    );
+
+    // Wrong route.
+    let mut binding = custom_binding();
+    binding.endpoint = "ollama".into();
+    assert!(
+        Adapter::new(
+            FakeOs::new(),
+            binding,
+            unmonitored_profile(),
+            Box::new(NoClaims)
+        )
+        .is_err()
+    );
+
+    // The valid custom binding is accepted.
+    assert!(
+        Adapter::new(
+            FakeOs::new(),
+            custom_binding(),
+            unmonitored_profile(),
+            Box::new(NoClaims)
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn snapshot_validate_rejects_forged_and_inconsistent_states() {
+    // Structurally valid snapshots pass.
+    assert!(synthetic_snapshot(Stage::Captured).validate().is_ok());
+    assert!(synthetic_snapshot(Stage::Absent).validate().is_ok());
+
+    // Unsupported version.
+    let mut s = synthetic_snapshot(Stage::Captured);
+    s.version = VERSION + 1;
+    assert!(s.validate().is_err());
+
+    // Missing provider id or target executable.
+    let mut s = synthetic_snapshot(Stage::Captured);
+    s.provider_id = String::new();
+    assert!(s.validate().is_err());
+    let mut s = synthetic_snapshot(Stage::Captured);
+    s.target_exe = String::new();
+    assert!(s.validate().is_err());
+
+    // Sealed field that is not valid hex.
+    let mut s = synthetic_snapshot(Stage::Captured);
+    s.sealed_evidence = "not-hex".into();
+    assert!(s.validate().is_err());
+
+    // An absent engine must carry neither an original pid nor a sealed launch.
+    let mut s = synthetic_snapshot(Stage::Absent);
+    s.original_pid = 4242;
+    assert!(s.validate().is_err());
+    let mut s = synthetic_snapshot(Stage::Absent);
+    s.sealed_launch = "ab".repeat(32);
+    assert!(s.validate().is_err());
+
+    // A present engine must carry an original pid and a sealed launch.
+    let mut s = synthetic_snapshot(Stage::Captured);
+    s.original_pid = 0;
+    assert!(s.validate().is_err());
+    let mut s = synthetic_snapshot(Stage::Captured);
+    s.sealed_launch = String::new();
+    assert!(s.validate().is_err());
+
+    // pause_complete is forged before the terminal stage, and legal only there.
+    let mut s = synthetic_snapshot(Stage::Captured);
+    s.pause_complete = true;
+    assert!(s.validate().is_err());
+    let mut s = synthetic_snapshot(Stage::StoppedVerified);
+    s.pause_complete = true;
+    assert!(s.validate().is_ok());
+}
+
+#[test]
+fn validate_transition_rejects_tampered_evidence_but_allows_progress() {
+    let old = synthetic_snapshot(Stage::Captured);
+
+    // Tampering with immutable evidence is refused.
+    let mut tampered = old.clone();
+    tampered.sealed_evidence = "cd".repeat(32);
+    assert!(old.validate_transition(&tampered).is_err());
+    let mut tampered = old.clone();
+    tampered.original_pid = 999;
+    assert!(old.validate_transition(&tampered).is_err());
+    let mut tampered = old.clone();
+    tampered.target_exe = r"C:\elsewhere.exe".into();
+    assert!(old.validate_transition(&tampered).is_err());
+
+    // Mutable progress may change as long as the new state is valid.
+    let mut progressed = old.clone();
+    progressed.stage = Stage::StopDispatched;
+    assert!(old.validate_transition(&progressed).is_ok());
+}
+
+#[test]
+fn begin_resets_progress_and_keeps_an_absent_engine_absent() {
+    let mut s = synthetic_snapshot(Stage::StoppedVerified);
+    s.pause_complete = true;
+    s.launch_receipt = Some(Receipt {
+        pid: 1,
+        created_at: 2,
+    });
+    s.replacement = Some(Replacement {
+        pid: 3,
+        created_at: 4,
+        path: r"C:\AI\engine\engine.exe".into(),
+    });
+    s.begin();
+    assert_eq!(s.stage, Stage::Captured);
+    assert!(!s.pause_complete);
+    assert!(s.launch_receipt.is_none());
+    assert!(s.replacement.is_none());
+
+    // An absent engine stays absent.
+    let mut absent = synthetic_snapshot(Stage::Absent);
+    absent.begin();
+    assert_eq!(absent.stage, Stage::Absent);
+}
+
+#[test]
+fn capture_refuses_before_claiming_when_the_binding_is_wrong() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut adapter = Adapter::new(
+        FakeOs::new(),
+        custom_binding(),
+        unmonitored_profile(),
+        Box::new(RecordingClaims {
+            calls: calls.clone(),
+        }),
+    )
+    .unwrap();
+    let mut other = custom_binding();
+    other.id = "different".into();
+    assert!(adapter.capture(&other, &[]).is_err());
+    // Ownership was not taken and nothing was touched.
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(adapter.os.observed.is_empty());
+    assert!(adapter.os.terminated.is_empty());
+    assert!(adapter.os.started.is_empty());
+    assert!(adapter.os.launched.is_empty());
+}
+
+#[test]
+fn capture_refuses_without_the_launcher_model_state_acknowledgment() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut profile = unmonitored_profile();
+    profile.accept_launcher_model_state = false;
+    let mut adapter = Adapter::new(
+        FakeOs::new(),
+        custom_binding(),
+        profile,
+        Box::new(RecordingClaims {
+            calls: calls.clone(),
+        }),
+    )
+    .unwrap();
+    assert!(adapter.capture(&custom_binding(), &[]).is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(adapter.os.observed.is_empty());
+}
+
+#[test]
+fn capture_refuses_when_no_stop_method_is_configured() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut profile = unmonitored_profile();
+    profile.stop = None;
+    let mut adapter = Adapter::new(
+        FakeOs::new(),
+        custom_binding(),
+        profile,
+        Box::new(RecordingClaims {
+            calls: calls.clone(),
+        }),
+    )
+    .unwrap();
+    assert!(adapter.capture(&custom_binding(), &[]).is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(adapter.os.observed.is_empty());
+}
+
+#[test]
+fn plan_pause_walks_the_stop_state_machine() {
+    let mut adapter = Adapter::new(
+        FakeOs::new(),
+        custom_binding(),
+        unmonitored_profile(),
+        Box::new(NoClaims),
+    )
+    .unwrap();
+    let binding = custom_binding();
+
+    // Captured passes the unmonitored busy gate and checkpoints StopIntent.
+    let entry = Entry {
+        binding: binding.clone(),
+        payload: synthetic_snapshot(Stage::Captured),
+        restore_complete: false,
+    };
+    let planned = adapter.plan(&entry, Intent::Pause).unwrap();
+    assert_eq!(planned.checkpoint.stage, Stage::StopIntent);
+
+    // StopIntent re-dispatches the stop without advancing the checkpoint.
+    let entry = Entry {
+        binding: binding.clone(),
+        payload: synthetic_snapshot(Stage::StopIntent),
+        restore_complete: false,
+    };
+    let planned = adapter.plan(&entry, Intent::Pause).unwrap();
+    assert_eq!(planned.checkpoint.stage, Stage::StopIntent);
+
+    // StopDispatched and StoppedVerified verify the stop in place.
+    for stage in [Stage::StopDispatched, Stage::StoppedVerified] {
+        let entry = Entry {
+            binding: binding.clone(),
+            payload: synthetic_snapshot(stage),
+            restore_complete: false,
+        };
+        let planned = adapter.plan(&entry, Intent::Pause).unwrap();
+        assert_eq!(planned.checkpoint.stage, stage);
+    }
+
+    // Absent has nothing to stop.
+    let entry = Entry {
+        binding: binding.clone(),
+        payload: synthetic_snapshot(Stage::Absent),
+        restore_complete: false,
+    };
+    let planned = adapter.plan(&entry, Intent::Pause).unwrap();
+    assert_eq!(planned.checkpoint.stage, Stage::Absent);
+
+    // A restore-stage engine cannot be paused without reconciling first.
+    for stage in [
+        Stage::StartIntent,
+        Stage::StartDispatched,
+        Stage::ReadyVerified,
+    ] {
+        let entry = Entry {
+            binding: binding.clone(),
+            payload: synthetic_snapshot(stage),
+            restore_complete: false,
+        };
+        assert!(adapter.plan(&entry, Intent::Pause).is_err());
+    }
+}
+
+#[test]
+fn plan_restore_walks_the_start_state_machine() {
+    let mut adapter = Adapter::new(
+        FakeOs::new(),
+        custom_binding(),
+        unmonitored_profile(),
+        Box::new(NoClaims),
+    )
+    .unwrap();
+    let binding = custom_binding();
+
+    // StoppedVerified checkpoints StartIntent and dispatches the launcher.
+    let entry = Entry {
+        binding: binding.clone(),
+        payload: synthetic_snapshot(Stage::StoppedVerified),
+        restore_complete: false,
+    };
+    let planned = adapter.plan(&entry, Intent::Restore).unwrap();
+    assert_eq!(planned.checkpoint.stage, Stage::StartIntent);
+
+    // A mid-pause engine is reconciled to StartIntent.
+    for stage in [Stage::Captured, Stage::StopIntent, Stage::StopDispatched] {
+        let entry = Entry {
+            binding: binding.clone(),
+            payload: synthetic_snapshot(stage),
+            restore_complete: false,
+        };
+        let planned = adapter.plan(&entry, Intent::Restore).unwrap();
+        assert_eq!(planned.checkpoint.stage, Stage::StartIntent);
+    }
+
+    // StartIntent dispatches, StartDispatched verifies readiness and
+    // ReadyVerified verifies the restore; none advance the checkpoint stage.
+    for (stage, expected) in [
+        (Stage::StartIntent, Stage::StartIntent),
+        (Stage::StartDispatched, Stage::StartDispatched),
+        (Stage::ReadyVerified, Stage::ReadyVerified),
+        (Stage::Absent, Stage::Absent),
+    ] {
+        let entry = Entry {
+            binding: binding.clone(),
+            payload: synthetic_snapshot(stage),
+            restore_complete: false,
+        };
+        let planned = adapter.plan(&entry, Intent::Restore).unwrap();
+        assert_eq!(planned.checkpoint.stage, expected);
+    }
+}
+
+#[test]
+fn plan_reconcile_is_refused_for_a_custom_engine() {
+    let mut adapter = Adapter::new(
+        FakeOs::new(),
+        custom_binding(),
+        unmonitored_profile(),
+        Box::new(NoClaims),
+    )
+    .unwrap();
+    let entry = Entry {
+        binding: custom_binding(),
+        payload: synthetic_snapshot(Stage::Captured),
+        restore_complete: false,
+    };
+    assert!(adapter.plan(&entry, Intent::Reconcile).is_err());
+}
+
+#[test]
+fn busy_gate_defers_an_unmonitored_engine_without_permission() {
+    let mut profile = unmonitored_profile();
+    profile.allow_unmonitored_interrupt = false;
+    let mut adapter =
+        Adapter::new(FakeOs::new(), custom_binding(), profile, Box::new(NoClaims)).unwrap();
+    // Pause from Captured hits the busy gate, which defers without permission.
+    let entry = Entry {
+        binding: custom_binding(),
+        payload: synthetic_snapshot(Stage::Captured),
+        restore_complete: false,
+    };
+    assert!(adapter.plan(&entry, Intent::Pause).is_err());
+}
+
+#[test]
+fn complete_is_true_only_for_a_finished_pause() {
+    let adapter = Adapter::new(
+        FakeOs::new(),
+        custom_binding(),
+        unmonitored_profile(),
+        Box::new(NoClaims),
+    )
+    .unwrap();
+    let mut paused = synthetic_snapshot(Stage::StoppedVerified);
+    paused.pause_complete = true;
+    assert!(adapter.complete(&paused, Intent::Pause));
+    assert!(!adapter.complete(&paused, Intent::Restore));
+
+    let not_done = synthetic_snapshot(Stage::StoppedVerified);
+    assert!(!adapter.complete(&not_done, Intent::Pause));
+}
+
+#[test]
+fn note_flags_process_only_readiness_when_no_probe_is_configured() {
+    let adapter = Adapter::new(
+        FakeOs::new(),
+        custom_binding(),
+        unmonitored_profile(),
+        Box::new(NoClaims),
+    )
+    .unwrap();
+    // A present engine with no ready probe is only process-verified.
+    assert!(
+        adapter
+            .note(&synthetic_snapshot(Stage::ReadyVerified))
+            .contains("process-verified")
+    );
+    // An absent engine has nothing to verify.
+    assert!(adapter.note(&synthetic_snapshot(Stage::Absent)).is_empty());
+
+    // With a ready probe configured, no caveat is added.
+    let mut profile = unmonitored_profile();
+    profile.ready = Some(ReadyProbe::HttpStatus {
+        path: "/health".into(),
+    });
+    let adapter =
+        Adapter::new(FakeOs::new(), custom_binding(), profile, Box::new(NoClaims)).unwrap();
+    assert!(
+        adapter
+            .note(&synthetic_snapshot(Stage::ReadyVerified))
+            .is_empty()
+    );
+}
+
+#[test]
+fn pause_stops_the_exact_instance_then_verifies_it_gone() {
+    let profile = unmonitored_profile();
+    let binding = custom_binding();
+    let target = profile.target_exe.clone();
+    let mut os = FakeOs::new();
+    // The captured instance is running at capture time.
+    os.observation = Observation::One(fixture_found(4242, 7, &target));
+    let mut adapter = Adapter::new(os, binding.clone(), profile, Box::new(NoClaims)).unwrap();
+
+    // Capture-time evidence: a real sealed launch, structural hex stand-ins.
+    let mut snapshot = synthetic_snapshot(Stage::Captured);
+    snapshot.target_exe = target;
+    snapshot.sealed_launch = seal(&fixture_launch()).unwrap();
+    let entry = Entry {
+        binding: binding.clone(),
+        payload: snapshot,
+        restore_complete: false,
+    };
+
+    // Pause dispatches a stop against the exact captured instance.
+    let planned = adapter.plan(&entry, Intent::Pause).unwrap();
+    assert_eq!(planned.checkpoint.stage, Stage::StopIntent);
+    let outcome = adapter.execute(&binding, planned.work).unwrap();
+    assert_eq!(outcome.payload.stage, Stage::StopDispatched);
+    assert!(!outcome.restore_complete);
+    assert_eq!(adapter.os.terminated.len(), 1);
+    assert_eq!(adapter.os.terminated[0].0, 4242);
+
+    // Verifying the stop confirms the instance is gone and completes the pause.
+    let verify = Entry {
+        binding: binding.clone(),
+        payload: outcome.payload,
+        restore_complete: false,
+    };
+    let planned = adapter.plan(&verify, Intent::Pause).unwrap();
+    assert_eq!(planned.checkpoint.stage, Stage::StopDispatched);
+    let outcome = adapter.execute(&binding, planned.work).unwrap();
+    assert_eq!(outcome.payload.stage, Stage::StoppedVerified);
+    assert!(outcome.payload.pause_complete);
+    assert!(!outcome.restore_complete);
+    assert!(adapter.complete(&outcome.payload, Intent::Pause));
+}

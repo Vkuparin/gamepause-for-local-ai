@@ -31,6 +31,9 @@ pub enum Kind {
     Hermes,
     /// Chosen executables stopped for gaming and relaunched afterwards.
     Process,
+    /// User-configured local inference engines, each with its own profile.
+    /// Multiple entries are allowed; each is one exact engine executable.
+    Custom,
 }
 impl Kind {
     pub fn name(self) -> &'static str {
@@ -39,6 +42,7 @@ impl Kind {
             Self::Ollama => "Ollama",
             Self::Hermes => "Hermes",
             Self::Process => "Other AI apps",
+            Self::Custom => "Custom engine",
         }
     }
 }
