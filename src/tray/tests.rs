@@ -208,6 +208,7 @@ fn timer_can_reenter_while_menu_context_is_alive() {
         ask_prompt: vec![],
         suggestion: None,
         power: Default::default(),
+        ..Default::default()
     }));
     {
         let mut state = shared.lock().unwrap();
@@ -337,6 +338,7 @@ fn native_popup_survives_repeated_timer_reentry() {
         ask_prompt: vec![],
         suggestion: None,
         power: Default::default(),
+        ..Default::default()
     }));
     let (tx, _rx) = mpsc::channel();
     {

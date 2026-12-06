@@ -179,7 +179,7 @@ impl<B: Backend> Engine<B> {
         steps: &mut Vec<VerifyStep>,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<()> {
-        self.verify_scope = Some(crate::provider::Kind::Ollama);
+        self.verify_scope = Some(super::VerifyScope::Kind(crate::provider::Kind::Ollama));
         let unloaded = self.pause_scoped(cancelled, false);
         let captured = self.recovery.as_ref().and_then(|journal| {
             journal
@@ -237,7 +237,7 @@ impl<B: Backend> Engine<B> {
         steps: &mut Vec<VerifyStep>,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<()> {
-        self.verify_scope = Some(crate::provider::Kind::Hermes);
+        self.verify_scope = Some(super::VerifyScope::Kind(crate::provider::Kind::Hermes));
         let paused = self.pause_scoped(cancelled, false);
         steps.push(VerifyStep {
             name: "hermes-pause".into(),
@@ -270,5 +270,142 @@ impl<B: Backend> Engine<B> {
         });
         paused?;
         restored
+    }
+    /// Scoped live pause-and-restore test for one saved, enabled custom engine
+    /// binding ID. Uses the exact same coordinator, durable journal, ownership
+    /// claims and game guards as real gameplay; leaves all other providers
+    /// untouched and clears `verify_scope` on every exit.
+    pub fn verify_custom_engine(
+        &mut self,
+        id: &str,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> VerifyReport {
+        let mut steps = Vec::new();
+        let mut phase = "guard";
+        let mut process_only = false;
+        let result = (|| -> Result<()> {
+            if self.config.mode != "active" || self.disabled || self.manual_pause || self.pending()
+            {
+                bail!(
+                    "Custom engine test unavailable in observe/disabled/paused mode or while \
+                     recovery is pending"
+                );
+            }
+            let Some(crate::config::Provider::Custom {
+                enabled, profile, ..
+            }) = self.config.providers.iter().find(|p| p.id() == id)
+            else {
+                bail!("Saved custom engine profile was not found");
+            };
+            if !enabled {
+                bail!("Enable and save this custom engine before running a live test");
+            }
+            profile.validate_enabled()?;
+            process_only = profile.ready.is_none();
+            if cancelled() {
+                bail!(
+                    "Custom engine test unavailable while a game is running or detection is \
+                     unavailable"
+                );
+            }
+            self.set_activity(Activity::Verifying);
+            self.verify_scope = Some(super::VerifyScope::Custom(id.into()));
+
+            phase = "custom-pause";
+            let paused = self.pause_scoped(cancelled, false);
+            let absent = self.recovery.as_ref().is_some_and(|journal| {
+                journal.providers.iter().all(|entry| match &entry.payload {
+                    crate::recovery::Payload::Custom(snap) => {
+                        snap.stage == crate::custom_engine::Stage::Absent
+                    }
+                    _ => true,
+                })
+            });
+            steps.push(VerifyStep {
+                name: "custom-pause".into(),
+                ok: paused.is_ok() && !absent,
+                detail: match &paused {
+                    Err(error) => format!("{error:#}"),
+                    Ok(()) if absent => {
+                        "Engine is not running; start it normally before running a live test".into()
+                    }
+                    Ok(()) => "Engine stopped and absence verified".into(),
+                },
+            });
+
+            // If any journal entry was created (including absent or partial pause),
+            // reconcile/restore it through the normal guarded restore path.
+            if self.pending() {
+                phase = "custom-restore";
+                let restored = self.restore_checked(cancelled, false).and_then(|()| {
+                    if self.pending() {
+                        bail!("Game detected or restore incomplete; recovery retained");
+                    }
+                    Ok(())
+                });
+                steps.push(VerifyStep {
+                    name: "custom-restore".into(),
+                    ok: restored.is_ok() && !absent,
+                    detail: match &restored {
+                        Err(error) => format!("{error:#}"),
+                        Ok(()) if absent => {
+                            "Nothing was stopped or restarted because the engine was not running"
+                                .into()
+                        }
+                        Ok(()) if process_only => {
+                            "Launcher restarted and matching process verified (readiness probe \
+                             not configured)"
+                                .into()
+                        }
+                        Ok(()) => {
+                            "Launcher restarted; matching process and readiness probe verified"
+                                .into()
+                        }
+                    },
+                });
+                paused?;
+                restored?;
+                if absent {
+                    bail!("Engine was not running; start it normally to run a live test");
+                }
+            } else {
+                paused?;
+            }
+            Ok(())
+        })();
+        self.verify_scope = None;
+        if let Err(error) = result {
+            if steps.is_empty() {
+                steps.push(VerifyStep {
+                    name: phase.into(),
+                    ok: false,
+                    detail: format!("{error:#}"),
+                });
+            }
+            self.last_error = format!("{error:#}");
+            self.set_activity(Activity::PartialFailure);
+        }
+        let ok = !steps.is_empty() && steps.iter().all(|s| s.ok);
+        if ok {
+            self.last_error.clear();
+        }
+        let summary = if ok {
+            if process_only {
+                "Local test passed (process-verified only; no readiness probe configured)".into()
+            } else {
+                "Local test passed".into()
+            }
+        } else {
+            format!(
+                "Local test did not pass{}: {}",
+                if self.pending() {
+                    " — recovery pending"
+                } else {
+                    ""
+                },
+                self.last_error
+            )
+        };
+        VerifyReport { steps, ok, summary }
     }
 }

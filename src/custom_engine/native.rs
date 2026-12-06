@@ -38,15 +38,29 @@ impl EngineOs for WindowsEngineOs {
             .collect::<Result<Vec<_>>>()?;
         let configured_identity = native::file_identity(path)
             .context("Configured executable's file identity could not be read")?;
-        Ok(classify(path, configured_identity, &candidates))
+        match classify(path, configured_identity, &candidates) {
+            Observation::Ambiguous(instances) => {
+                let roots = super::target::collapse_same_tree_roots(self, instances)?;
+                match roots.len() {
+                    0 => Ok(Observation::Absent),
+                    1 => Ok(Observation::One(roots.into_iter().next().unwrap())),
+                    _ => Ok(Observation::Ambiguous(roots)),
+                }
+            }
+            other => Ok(other),
+        }
     }
 
     fn launch_details(&mut self, found: &Found) -> Result<Launch> {
         native::launch_details(found)
     }
 
-    fn children(&mut self, pid: u32) -> Result<Vec<Found>> {
-        native::children(pid)
+    fn children(&mut self, parent: &Found) -> Result<Vec<Found>> {
+        native::children(parent.pid, parent.created_at)
+    }
+
+    fn descendants(&mut self, root: &Found) -> Result<Vec<Found>> {
+        native::descendants(root.pid, root.created_at)
     }
 
     fn alive(&mut self, found: &Found) -> Result<bool> {
@@ -110,6 +124,9 @@ pub fn resolve_plan(launcher: &str, working_dir: Option<&str>) -> Result<Launche
     check_path(launcher, kind.is_script())?;
     let canonical = std::fs::canonicalize(launcher)
         .with_context(|| format!("The launcher {launcher} does not exist or cannot be resolved"))?;
+    if !canonical.is_file() {
+        bail!("The launcher {launcher} is not a file");
+    }
     check_local_drive(&canonical)?;
     refuse_gamepause_itself(&canonical)?;
     let working_dir = match working_dir {
@@ -173,15 +190,22 @@ fn check_local_drive(path: &Path) -> Result<()> {
 }
 
 /// The drive root ("C:\") of a path, with any extended-length prefix
-/// stripped. None when the root cannot be determined.
-fn drive_root(path: &Path) -> Option<String> {
+/// stripped. Returns None for UNC paths (`\\?\UNC\...` or `\\server\...`)
+/// and any path without a local `X:` drive prefix.
+pub(super) fn drive_root(path: &Path) -> Option<String> {
     let text = path.to_string_lossy();
     let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
-    let drive = text.chars().next()?;
-    if !drive.is_ascii_alphabetic() {
+    if text
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
+    {
         return None;
     }
-    Some(format!("{drive}:\\"))
+    let bytes = text.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return None;
+    }
+    Some(format!("{}:\\", bytes[0] as char))
 }
 
 /// The launcher must not be GamePause itself, decided by file identity so
@@ -210,8 +234,8 @@ fn refuse_install_folder(working_dir: &Path) -> Result<()> {
         .context("GamePause has no install folder to compare against")?;
     let install =
         std::fs::canonicalize(install).context("GamePause's install folder cannot be resolved")?;
-    if working_dir == install {
-        bail!("The working directory is GamePause's install folder; pick another one");
+    if working_dir == install || working_dir.starts_with(&install) {
+        bail!("The working directory is inside GamePause's install folder; pick another one");
     }
     Ok(())
 }

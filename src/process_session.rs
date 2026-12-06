@@ -5,7 +5,7 @@ pub(crate) mod native;
 mod sealing;
 
 pub use sealing::{open, seal};
-pub(crate) use sealing::{open_value, seal_value};
+pub(crate) use sealing::{open_value, seal_value, sha256_hex};
 
 use crate::{
     config::ProcessApp,
@@ -151,6 +151,8 @@ pub struct Adapter<O> {
     pub os: O,
     binding: Binding,
     apps: Vec<ProcessApp>,
+    /// Optional shared cross-process executable claims.
+    claims: Option<crate::ownership::SharedClaims>,
     /// A retry plans every stop or start again, each behind its own checkpoint.
     retry: std::cell::Cell<bool>,
 }
@@ -170,7 +172,7 @@ fn roots<'a>(found: &'a [Found], path: &str) -> Vec<&'a Found> {
         })
         .collect()
 }
-fn same_launch(a: &Launch, b: &Launch) -> bool {
+pub(crate) fn same_launch(a: &Launch, b: &Launch) -> bool {
     a.command_line == b.command_line && crate::discovery::same_path(&a.directory, &b.directory)
 }
 // Older captures stripped the separator from a drive root. No other drive-relative
@@ -197,8 +199,26 @@ impl<O: Os> Adapter<O> {
             os,
             binding,
             apps,
+            claims: None,
             retry: std::cell::Cell::new(false),
         })
+    }
+    pub fn with_claims(mut self, claims: crate::ownership::SharedClaims) -> Self {
+        self.claims = Some(claims);
+        self
+    }
+    fn claim_paths(&self, binding: &Binding, paths: &[String]) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let Some(claims) = &self.claims else {
+            return Ok(());
+        };
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let mut guard = claims
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Provider ownership lock is poisoned; control refused"))?;
+        guard.claim_targets(&binding.id, Kind::Process, &[], &refs)
     }
     fn guard(&self, binding: &Binding) -> Result<()> {
         if *binding != self.binding {
@@ -226,6 +246,7 @@ impl<O: Os> Runtime for Adapter<O> {
             .iter()
             .map(|app| app.path.clone())
             .collect::<Vec<_>>();
+        self.claim_paths(binding, &paths)?;
         let found = self.os.running(&paths)?;
         let mut apps = Vec::new();
         for configured in &self.apps {
@@ -336,6 +357,7 @@ impl<O: Os> Runtime for Adapter<O> {
         match work.operation {
             Operation::Stop(index) => {
                 let app = &snapshot.apps[index];
+                self.claim_paths(binding, std::slice::from_ref(&app.path))?;
                 let found = self.os.running(std::slice::from_ref(&app.path))?;
                 if found.len() > MAX_PROCESSES {
                     bail!("Too many process instances; pause held and recovery retained");
@@ -401,6 +423,7 @@ impl<O: Os> Runtime for Adapter<O> {
             }
             Operation::Start(index) => {
                 let app = snapshot.apps[index].clone();
+                self.claim_paths(binding, std::slice::from_ref(&app.path))?;
                 // The n-th instance of a path is already present when at least n
                 // are running: after a lost response, or if the user restarted it.
                 let wanted = snapshot.apps[..=index]

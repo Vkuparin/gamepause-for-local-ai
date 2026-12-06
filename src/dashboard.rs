@@ -8,6 +8,7 @@
 mod activity;
 mod bridge;
 mod chrome;
+mod custom_engines;
 mod dialogs;
 mod game_rules;
 mod games;
@@ -68,6 +69,7 @@ enum SettingsPage {
     LMStudio,
     Ollama,
     Apps,
+    CustomEngines,
     Recovery,
     Diagnostics,
 }
@@ -82,6 +84,11 @@ enum Modal {
     Remove(Row),
     Resume(crate::gameplay::RestoreOffer, Vec<bool>),
     Verify,
+    VerifyCustomEngine {
+        id: String,
+        name: String,
+        revision: u64,
+    },
     ReplaceLM(crate::lmstudio::LoadoutOffer),
     Help,
     /// Escape was pressed in Advanced with unsaved edits.
@@ -116,6 +123,7 @@ struct Dashboard {
     icons: crate::game_icons::Cache,
     worker_log: Option<String>,
     shown_lm_offer: Option<crate::lmstudio::LoadoutOffer>,
+    custom_editor: custom_engines::CustomEngineEditor,
 }
 impl Dashboard {
     fn new(
@@ -153,6 +161,7 @@ impl Dashboard {
             icons: Default::default(),
             worker_log: None,
             shown_lm_offer: None,
+            custom_editor: Default::default(),
         }
     }
     fn action(&self, action: Action, label: &str) {
@@ -496,6 +505,7 @@ impl eframe::App for Dashboard {
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.stopping {
             self.visible = false;
+            self.custom_editor.clear_sensitive();
         }
         RUNNING_REQUESTED.store(
             self.visible && self.page == Page::Running && !s.config.advanced_settings_visible,

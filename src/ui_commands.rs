@@ -67,3 +67,27 @@ pub fn verify_available(state: &crate::app::Shared) -> bool {
         && state.active_games.is_empty()
         && state.discovery_errors.is_empty()
 }
+pub fn verify_custom_available(state: &crate::app::Shared, profile_id: &str) -> bool {
+    let profile_enabled =
+        state.config.providers.iter().any(|p| {
+            p.kind() == crate::provider::Kind::Custom && p.id() == profile_id && p.enabled()
+        });
+    let known_absent = state
+        .custom_checks
+        .get(profile_id)
+        .filter(|report| report.config_revision == state.settings_revision)
+        .is_some_and(|report| report.target_state == "absent");
+    profile_enabled
+        && !known_absent
+        && state.config.advanced_settings_visible
+        && state.active_mode
+        && state.discovery_ready
+        && state.detection_ok
+        && !state.disabled
+        && !state.pending
+        && !state.manual_pause
+        && !state.verifying
+        && !state.activity.busy()
+        && state.active_games.is_empty()
+        && state.discovery_errors.is_empty()
+}

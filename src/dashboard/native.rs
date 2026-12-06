@@ -63,9 +63,18 @@ pub(super) fn native_window(frame: &eframe::Frame) -> Option<HWND> {
     }
 }
 pub(super) fn browse(hwnd: HWND) -> anyhow::Result<Option<String>> {
+    browse_with_filter(hwnd, "Windows executable (*.exe)\0*.exe\0\0")
+}
+pub(super) fn browse_launcher(hwnd: HWND) -> anyhow::Result<Option<String>> {
+    browse_with_filter(
+        hwnd,
+        "Scripts and programs (*.bat;*.cmd;*.ps1;*.exe)\0*.bat;*.cmd;*.ps1;*.exe\0\0",
+    )
+}
+fn browse_with_filter(hwnd: HWND, filter_text: &str) -> anyhow::Result<Option<String>> {
     unsafe {
         let mut buffer = vec![0u16; 32768];
-        let filter = wide("Windows executable (*.exe)\0*.exe\0\0");
+        let filter = wide(filter_text);
         let mut dialog: OPENFILENAMEW = std::mem::zeroed();
         dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
         dialog.hwndOwner = hwnd;

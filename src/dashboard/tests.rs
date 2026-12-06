@@ -495,7 +495,8 @@ fn three_main_providers_and_other_apps_have_stable_visible_rows() {
             match provider {
                 crate::config::Provider::Ollama { enabled, .. }
                 | crate::config::Provider::Hermes { enabled, .. }
-                | crate::config::Provider::Process { enabled, .. } => *enabled = false,
+                | crate::config::Provider::Process { enabled, .. }
+                | crate::config::Provider::Custom { enabled, .. } => *enabled = false,
                 _ => (),
             }
         }
@@ -737,4 +738,211 @@ fn lm_replacement_confirmation_rejects_stale_or_unavailable_offers() {
     s.commands.settings_pending = false;
     s.detection_ok = false;
     assert!(dialogs::confirmed_lm_replacement(&s, &offer).is_err());
+}
+
+fn sample_custom_provider(
+    id: &str,
+    name: &str,
+    exe: &str,
+    enabled: bool,
+) -> crate::config::Provider {
+    crate::config::Provider::Custom {
+        id: id.into(),
+        enabled,
+        profile: Box::new(crate::custom_engine::CustomProfile {
+            name: name.into(),
+            preset: crate::custom_engine::Preset::Basalt,
+            target_exe: exe.into(),
+            launcher: crate::custom_engine::Launcher {
+                path: r"C:\AI\basalt\start.bat".into(),
+                working_dir: None,
+            },
+            stop: Some(crate::custom_engine::StopMethod::Terminate),
+            stop_descendants: false,
+            allow_unmonitored_interrupt: true,
+            accept_launcher_model_state: true,
+            endpoint: None,
+            busy: None,
+            ready: None,
+            startup_timeout_secs: 180,
+            stop_timeout_secs: 15,
+        }),
+    }
+}
+
+#[test]
+fn custom_engine_editor_helpers_generate_stable_ids_and_seal_tokens() {
+    use super::custom_engines::{
+        format_dot_fields, generate_custom_id, parse_dot_fields, preset_support_label,
+        seal_bearer_for_profile,
+    };
+    let mut providers = Config::default().providers;
+    let first_id = generate_custom_id(&providers, crate::custom_engine::Preset::Basalt);
+    assert_eq!(first_id, "basalt-1");
+    providers.push(sample_custom_provider(
+        &first_id,
+        "Basalt",
+        r"C:\AI\b1\basalt.exe",
+        false,
+    ));
+    let second_id = generate_custom_id(&providers, crate::custom_engine::Preset::Basalt);
+    assert_eq!(second_id, "basalt-2");
+
+    assert_eq!(
+        preset_support_label(crate::custom_engine::Preset::Basalt),
+        "Experimental"
+    );
+    assert_eq!(
+        preset_support_label(crate::custom_engine::Preset::Generic),
+        "Custom"
+    );
+
+    let parsed = parse_dot_fields("metrics.active, queue.pending; running");
+    assert_eq!(
+        parsed,
+        vec![
+            vec!["metrics".to_string(), "active".to_string()],
+            vec!["queue".to_string(), "pending".to_string()],
+            vec!["running".to_string()],
+        ]
+    );
+    assert_eq!(
+        format_dot_fields(&parsed),
+        "metrics.active, queue.pending, running"
+    );
+
+    let secret = "SENTINEL-SECRET-TOKEN";
+    let sealed = seal_bearer_for_profile(secret).unwrap();
+    assert!(!sealed.contains(secret));
+    assert!(seal_bearer_for_profile("").is_err());
+    let bad = seal_bearer_for_profile("bad\r\ntoken").unwrap_err();
+    assert!(!format!("{bad:#}").contains("bad\r\ntoken"));
+}
+
+#[test]
+fn rebase_draft_merges_custom_providers_by_id_and_detects_conflicts() {
+    let mut base = Config::default();
+    base.providers.push(sample_custom_provider(
+        "basalt-1",
+        "Basalt",
+        r"C:\AI\b1\basalt.exe",
+        false,
+    ));
+
+    // Draft adds a second custom engine while saved changes poll_seconds.
+    let mut draft = base.clone();
+    draft.providers.push(sample_custom_provider(
+        "custom-1",
+        "Llama",
+        r"C:\AI\llama\llama.exe",
+        false,
+    ));
+    let mut saved = base.clone();
+    saved.poll_seconds = 5.0;
+
+    let merged = rebase_draft(&base, &draft, &saved).unwrap();
+    assert_eq!(merged.poll_seconds, 5.0);
+    assert!(merged.providers.iter().any(|p| p.id() == "basalt-1"));
+    assert!(merged.providers.iter().any(|p| p.id() == "custom-1"));
+
+    // Editing a custom engine in draft that was removed in saved returns None (requires reload).
+    let mut edited_draft = base.clone();
+    if let crate::config::Provider::Custom { profile, .. } = &mut edited_draft.providers[4] {
+        profile.name = "Renamed Basalt".into();
+    }
+    let mut removed_saved = base.clone();
+    removed_saved.providers.retain(|p| p.id() != "basalt-1");
+    assert!(rebase_draft(&base, &edited_draft, &removed_saved).is_none());
+}
+
+#[test]
+fn view_data_reports_custom_engines_by_id_without_false_model_claims() {
+    use crate::coordinator::{Report, State};
+    use crate::provider::{Guarantee, Kind};
+    let mut s = fixture();
+    let baseline = view_data::provider_status(&s);
+
+    // Disabled custom profile with no pending recovery does not alter normal dashboard.
+    s.config.providers.push(sample_custom_provider(
+        "basalt-1",
+        "Basalt",
+        r"C:\AI\b1\basalt.exe",
+        false,
+    ));
+    assert_eq!(view_data::provider_status(&s), baseline);
+
+    // Two enabled custom profiles report independently with truthful process-lifecycle labels.
+    if let crate::config::Provider::Custom { enabled, .. } = &mut s.config.providers[4] {
+        *enabled = true;
+    }
+    s.config.providers.push(sample_custom_provider(
+        "strata-1",
+        "Strata",
+        r"C:\AI\strata\strata.exe",
+        true,
+    ));
+    s.provider_statuses.push(Report {
+        id: "basalt-1".into(),
+        kind: Kind::Custom,
+        guarantee: Guarantee::ProcessRelaunch,
+        state: State::Paused,
+        pending: true,
+        error: String::new(),
+        retry_seconds: None,
+        note: String::new(),
+    });
+    s.provider_statuses.push(Report {
+        id: "strata-1".into(),
+        kind: Kind::Custom,
+        guarantee: Guarantee::ProcessRelaunch,
+        state: State::Restored,
+        pending: false,
+        error: String::new(),
+        retry_seconds: None,
+        note: "Engine readiness is process-verified only; no readiness probe is configured.".into(),
+    });
+    assert!(s.provider_pending_id("basalt-1"));
+    assert!(!s.provider_pending_id("strata-1"));
+
+    let rows = view_data::provider_status(&s);
+    let basalt_row = rows.iter().find(|r| r.0 == "Basalt:").unwrap();
+    let strata_row = rows.iter().find(|r| r.0 == "Strata:").unwrap();
+    assert_eq!(basalt_row.1, "Stopped for gaming");
+    assert_eq!(strata_row.1, "Process running");
+    for row in [basalt_row, strata_row] {
+        assert!(!row.1.contains("Models"));
+        assert!(!row.1.contains("VRAM"));
+    }
+}
+
+#[test]
+fn custom_engines_settings_page_renders_without_panicking() {
+    let mut state = fixture();
+    state.config.advanced_settings_visible = true;
+    state.config.providers.push(sample_custom_provider(
+        "basalt-1",
+        "Basalt",
+        r"C:\AI\b1\basalt.exe",
+        false,
+    ));
+    let mut d = dashboard(state.clone());
+    d.settings_page = SettingsPage::CustomEngines;
+    d.custom_editor.selected_id = Some("basalt-1".into());
+    let ctx = Context::default();
+    design::fonts(&ctx);
+    let _ = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 800.0))),
+            ..Default::default()
+        },
+        |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                d.advanced(
+                    ui,
+                    &state,
+                    design::Palette::for_mode(true, false, Look::Running),
+                );
+            });
+        },
+    );
 }

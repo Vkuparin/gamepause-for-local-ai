@@ -7,6 +7,7 @@
 //! with later tickets; the bounded read-only HTTP observation helper is
 //! here. The boundary itself is injectable and fully exercised against
 //! stand-ins in tests.
+mod check;
 mod config;
 mod launch;
 mod native;
@@ -20,8 +21,11 @@ mod target;
 /// addresses live in the profile, not in a single shared route.
 pub const ROUTE: &str = "local-custom";
 
+pub use check::{CheckReport, DiagnosticSummaryDto, check_profile};
 pub use config::{
-    BusyProbe, CustomProfile, Endpoint, Launcher, Preset, ProbeValue, ReadyProbe, StopMethod,
+    BusyProbe, CustomProfile, DEFAULT_STARTUP_TIMEOUT_SECS, DEFAULT_STOP_TIMEOUT_SECS, Endpoint,
+    Launcher, Preset, ProbeValue, ReadyProbe, STARTUP_TIMEOUT_RANGE, STOP_TIMEOUT_RANGE,
+    StopMethod,
 };
 pub use launch::{
     FileFingerprint, LaunchReceipt, LauncherEvidence, LauncherKind, LauncherPlan, build_command,
@@ -34,10 +38,14 @@ pub use probe::{
     BusyCheck, BusyObservation, MAX_PROBE_DEADLINE, MAX_PROBE_RESPONSE_BYTES, PROBE_DEADLINE,
     Probe, ProbeCategory, ProbeKind, ProbeObservation, ReadyCheck, ReadyObservation,
 };
-pub use session::{Adapter, ClaimBoundary, NoClaims, Receipt, Replacement, Snapshot, Stage, Work};
+pub use session::{
+    Adapter, ClaimBoundary, Clock, DRAIN_BUDGET, NoClaims, PAYLOAD_VERSION, Receipt, RefuseClaims,
+    Replacement, Snapshot, Stage, SystemClock, VERSION, Work, binding,
+};
 pub use target::{
     Candidate, Captured, Confirmation, EngineOs, Helper, HelperState, Observation, StopResult,
-    capture_target, classify, confirm_gone, confirm_stop, same_instance, scan_name, stop_target,
+    capture_target, classify, collapse_same_tree_roots, confirm_gone, confirm_stop, pid_in_tree,
+    same_instance, scan_name, stop_target,
 };
 
 #[cfg(test)]

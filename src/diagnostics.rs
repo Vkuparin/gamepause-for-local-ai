@@ -125,6 +125,14 @@ pub fn doctor(config: &Config, folder: &Path) -> Value {
                         "executable":crate::process_session::file_name(&app.path),
                         "relaunch":app.relaunch})).collect::<Vec<_>>(),
                     "detail":"Untested with the real tools. Stops the chosen executables and relaunches them with the recorded command line and folder; environment variables and in-flight work are not preserved."}),
+                Provider::Custom { profile, .. } => json!({
+                    "name": profile.name,
+                    "preset": profile.preset,
+                    "executable": crate::process_session::file_name(&profile.target_exe),
+                    "has_endpoint": profile.endpoint.is_some(),
+                    "has_busy_probe": profile.busy.is_some(),
+                    "has_ready_probe": profile.ready.is_some(),
+                    "detail": "User-configured local engine stopped by exact process identity and restarted with the user's launcher."}),
             }
         };
         evidence["id"] = json!(provider.id());
@@ -175,18 +183,21 @@ pub fn render(shared: &crate::app::Shared) -> String {
         .to_string(),
     ];
     for provider in &shared.config.providers {
-        let label = provider.kind().name();
+        let label = provider.display_name();
         if let Some(status) = shared
             .provider_statuses
             .iter()
-            .find(|status| status.kind == provider.kind())
+            .find(|status| status.id == provider.id())
         {
             lines.push(format!(
                 "{label} recovery: {:?}. {}",
                 status.state, status.error
             ));
         }
-        if shared.provider_pending(provider.kind()) {
+        if shared.provider_pending_id(provider.id())
+            || (provider.kind() != crate::provider::Kind::Custom
+                && shared.provider_pending(provider.kind()))
+        {
             lines.push(format!(
                 "{label}: Restore saved recovery before disabling or changing its route."
             ));
@@ -228,7 +239,7 @@ pub fn render(shared: &crate::app::Shared) -> String {
         let fields: &[&str] = match provider {
             Provider::LMStudio { .. } => &["cli_version", "server", "loaded_models", "ws_protocol"],
             Provider::Ollama { .. } => &["version", "inventory"],
-            Provider::Process { .. } => &[],
+            Provider::Process { .. } | Provider::Custom { .. } => &[],
             Provider::Hermes { .. } => &["runtime"],
         };
         for field in fields {

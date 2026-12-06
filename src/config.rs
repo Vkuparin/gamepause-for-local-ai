@@ -108,6 +108,13 @@ pub enum Provider {
         enabled: bool,
         apps: Vec<ProcessApp>,
     },
+    /// User-configured local inference server stopped by exact process identity
+    /// and restarted through the user's own launcher script.
+    Custom {
+        id: String,
+        enabled: bool,
+        profile: Box<crate::custom_engine::CustomProfile>,
+    },
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -131,14 +138,16 @@ impl Provider {
             Self::LMStudio { id, .. }
             | Self::Ollama { id, .. }
             | Self::Process { id, .. }
-            | Self::Hermes { id, .. } => id,
+            | Self::Hermes { id, .. }
+            | Self::Custom { id, .. } => id,
         }
     }
     pub fn enabled(&self) -> bool {
         match self {
             Self::LMStudio { enabled, .. }
             | Self::Ollama { enabled, .. }
-            | Self::Hermes { enabled, .. } => *enabled,
+            | Self::Hermes { enabled, .. }
+            | Self::Custom { enabled, .. } => *enabled,
             // With no app chosen there is nothing to control.
             Self::Process { enabled, apps, .. } => *enabled && !apps.is_empty(),
         }
@@ -149,6 +158,7 @@ impl Provider {
             Self::Ollama { .. } => crate::provider::Kind::Ollama,
             Self::Process { .. } => crate::provider::Kind::Process,
             Self::Hermes { .. } => crate::provider::Kind::Hermes,
+            Self::Custom { .. } => crate::provider::Kind::Custom,
         }
     }
     pub fn endpoint(&self) -> &str {
@@ -157,6 +167,13 @@ impl Provider {
             Self::Ollama { endpoint, .. } => endpoint,
             Self::Process { .. } => crate::process_session::ROUTE,
             Self::Hermes { .. } => crate::hermes::ROUTE,
+            Self::Custom { .. } => crate::custom_engine::ROUTE,
+        }
+    }
+    pub fn display_name(&self) -> &str {
+        match self {
+            Self::Custom { profile, .. } => &profile.name,
+            _ => self.kind().name(),
         }
     }
 }
@@ -509,8 +526,11 @@ impl Config {
         let mut ids = std::collections::HashSet::new();
         let mut kinds = std::collections::HashSet::new();
         let mut endpoints = std::collections::HashSet::new();
-        if self.providers.len() > 4 {
-            bail!("Only one entry per supported provider kind is allowed");
+        let mut custom_count = 0usize;
+        let mut enabled_targets = std::collections::HashSet::new();
+        let mut enabled_custom_endpoints = std::collections::HashSet::new();
+        if self.providers.len() > 12 {
+            bail!("Too many configured providers (at most 4 built-in and 8 custom engines)");
         }
         for provider in &self.providers {
             let id = provider.id();
@@ -523,7 +543,12 @@ impl Config {
             {
                 bail!("Invalid or duplicate provider ID");
             }
-            if !kinds.insert(provider.kind()) {
+            if provider.kind() == crate::provider::Kind::Custom {
+                custom_count += 1;
+                if custom_count > 8 {
+                    bail!("At most 8 custom engine profiles are supported");
+                }
+            } else if !kinds.insert(provider.kind()) {
                 bail!("Duplicate provider kind");
             }
             if let Provider::Process { apps, .. } = provider {
@@ -540,12 +565,47 @@ impl Config {
                         "Other AI apps need a name and a distinct full path to an .exe file, at most 32"
                     );
                 }
+                if provider.enabled() {
+                    for app in apps {
+                        if !enabled_targets.insert(crate::discovery::canonical(&app.path)) {
+                            bail!(
+                                "Duplicate engine executable across enabled Other AI apps and custom engines"
+                            );
+                        }
+                    }
+                }
+            } else if let Provider::Custom {
+                enabled, profile, ..
+            } = provider
+            {
+                if *enabled {
+                    profile.validate_enabled()?;
+                    if !enabled_targets.insert(crate::discovery::canonical(&profile.target_exe)) {
+                        bail!(
+                            "Each enabled custom engine and Other AI app must use a distinct engine executable"
+                        );
+                    }
+                    if let Some(ep) = &profile.endpoint {
+                        let norm = normalized_endpoint(&ep.address)?;
+                        if !enabled_custom_endpoints.insert(norm) {
+                            bail!("Duplicate custom engine endpoint");
+                        }
+                    }
+                } else {
+                    profile.validate()?;
+                }
             } else if let Provider::Hermes { home, .. } = provider {
                 if !home.is_empty() && !crate::hermes::local_path(home) {
                     bail!("Hermes data directory must be a full path");
                 }
             } else if !endpoints.insert(normalized_endpoint(provider.endpoint())?) {
                 bail!("Duplicate provider endpoint");
+            }
+        }
+        // Enabled custom engine endpoints must not collide with built-in provider endpoints.
+        for endpoint in &enabled_custom_endpoints {
+            if endpoints.contains(endpoint) {
+                bail!("Custom engine endpoint collides with a built-in provider endpoint");
             }
         }
         if let Some(Provider::Hermes { home, .. }) = self
@@ -558,25 +618,29 @@ impl Config {
             } else {
                 home.into()
             };
+            let is_hermes_binary = |path: &str| {
+                crate::discovery::inside(path, &home.to_string_lossy())
+                    && matches!(
+                        crate::process_session::file_name(path)
+                            .to_ascii_lowercase()
+                            .as_str(),
+                        "llama-server.exe" | "hermes.exe" | "hermes desktop.exe"
+                    )
+            };
             if self
                 .providers
                 .iter()
                 .filter(|p| p.enabled())
                 .any(|p| match p {
-                    Provider::Process { apps, .. } => apps.iter().any(|a| {
-                        crate::discovery::inside(&a.path, &home.to_string_lossy())
-                            && matches!(
-                                crate::process_session::file_name(&a.path)
-                                    .to_ascii_lowercase()
-                                    .as_str(),
-                                "llama-server.exe" | "hermes.exe" | "hermes desktop.exe"
-                            )
-                    }),
+                    Provider::Process { apps, .. } => {
+                        apps.iter().any(|a| is_hermes_binary(&a.path))
+                    }
+                    Provider::Custom { profile, .. } => is_hermes_binary(&profile.target_exe),
                     _ => false,
                 })
             {
                 bail!(
-                    "Hermes runtime is also chosen under Other AI apps; remove duplicate control"
+                    "Hermes runtime is also chosen under Other AI apps or Custom engines; remove duplicate control"
                 );
             }
         }

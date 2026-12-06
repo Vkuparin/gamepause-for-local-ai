@@ -24,6 +24,29 @@ use std::path::PathBuf;
 use std::time::Duration;
 type ProviderObserver = Box<dyn FnMut(&[crate::coordinator::Report]) + Send>;
 
+/// Durable recovery summary for one provider, published in `status.json`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct PendingProvider {
+    pub id: String,
+    pub kind: crate::provider::Kind,
+    pub pause_complete: bool,
+    pub restore_complete: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum VerifyScope {
+    Kind(crate::provider::Kind),
+    Custom(String),
+}
+impl VerifyScope {
+    pub(super) fn matches(&self, binding: &Binding) -> bool {
+        match self {
+            Self::Kind(kind) => binding.kind == *kind,
+            Self::Custom(id) => binding.kind == crate::provider::Kind::Custom && binding.id == *id,
+        }
+    }
+}
+
 pub struct Engine<B: Backend> {
     pub backend: B,
     pub config: Config,
@@ -61,14 +84,16 @@ pub struct Engine<B: Backend> {
     /// Approximate model memory the current pause released; 0 when unknown,
     /// including after a restart mid-pause.
     pub freed_bytes: u64,
-    /// Round-trip verification drives one provider at a time.
-    verify_scope: Option<crate::provider::Kind>,
+    /// Round-trip verification drives one provider (or custom ID) at a time.
+    verify_scope: Option<VerifyScope>,
     provider_progress: Option<ProviderObserver>,
     coordinator_memory: Option<crate::coordinator::Continuation<crate::recovery::Payload>>,
     adapter_progress: Option<crate::lm_session::Progress>,
     ollama_runtime: crate::provider_runtime::OllamaRuntime,
     process_runtime: crate::provider_runtime::ProcessRuntime,
     hermes_runtime: crate::provider_runtime::HermesRuntime,
+    custom_runtime: crate::provider_runtime::CustomRuntime,
+    claims: crate::ownership::SharedClaims,
     provider_now: Duration,
     progress: Option<Box<dyn FnMut(Activity) + Send>>,
     quiet_since: Option<f64>,
@@ -101,6 +126,11 @@ impl<B: Backend> Engine<B> {
         } else {
             Activity::Unknown
         };
+        let claims = crate::ownership::SharedClaims::default();
+        let mut process_runtime = crate::provider_runtime::ProcessRuntime::default();
+        process_runtime.set_claims(claims.clone());
+        let mut custom_runtime = crate::provider_runtime::CustomRuntime::default();
+        custom_runtime.set_claims(claims.clone());
         Ok(Self {
             remembered_games,
             backend,
@@ -130,8 +160,10 @@ impl<B: Backend> Engine<B> {
             coordinator_memory: None,
             adapter_progress: None,
             ollama_runtime: Default::default(),
-            process_runtime: Default::default(),
+            process_runtime,
             hermes_runtime: Default::default(),
+            custom_runtime,
+            claims,
             provider_now: Duration::ZERO,
             progress: None,
             quiet_since: None,
@@ -155,6 +187,42 @@ impl<B: Backend> Engine<B> {
     }
     pub fn pending(&self) -> bool {
         self.recovery.is_some() || self.state.is_some()
+    }
+    /// Public, secret-free summary of providers with durable recovery entries
+    /// (published in `status.json` so external supervisors and diagnostics can
+    /// observe per-provider recovery immediately, including before the first
+    /// coordinator tick or in observation mode).
+    pub fn pending_providers(&self) -> Vec<PendingProvider> {
+        if let Some(journal) = &self.recovery {
+            return journal
+                .providers
+                .iter()
+                .map(|entry| PendingProvider {
+                    id: entry.binding.id.clone(),
+                    kind: entry.binding.kind,
+                    pause_complete: match &entry.payload {
+                        crate::recovery::Payload::LMStudio(s) => s.pause_complete,
+                        crate::recovery::Payload::Ollama(s) => s.pause_complete,
+                        crate::recovery::Payload::Process(s) => s.pause_complete,
+                        crate::recovery::Payload::Hermes(s) => s.pause_complete,
+                        crate::recovery::Payload::Custom(s) => s.pause_complete,
+                    },
+                    restore_complete: entry.restore_complete,
+                })
+                .collect();
+        }
+        if let Some(snapshot) = &self.state {
+            return vec![PendingProvider {
+                id: self
+                    .binding
+                    .as_ref()
+                    .map_or_else(|| "lmstudio-main".into(), |binding| binding.id.clone()),
+                kind: crate::provider::Kind::LMStudio,
+                pause_complete: snapshot.pause_complete,
+                restore_complete: false,
+            }];
+        }
+        Vec::new()
     }
     pub fn pause_verified(&self) -> bool {
         if self.resume_pending
@@ -182,18 +250,19 @@ impl<B: Backend> Engine<B> {
                         crate::recovery::Payload::Ollama(snapshot) => snapshot.pause_complete,
                         crate::recovery::Payload::Process(snapshot) => snapshot.pause_complete,
                         crate::recovery::Payload::Hermes(snapshot) => snapshot.pause_complete,
+                        crate::recovery::Payload::Custom(snapshot) => snapshot.pause_complete,
                     })
                 },
             )
     }
     /// Enabled provider names for status text; LM Studio when none is enabled.
     fn provider_names(&self) -> String {
-        let names = self
-            .control_config()
+        let control = self.control_config();
+        let names = control
             .providers
             .iter()
             .filter(|provider| provider.enabled())
-            .map(|provider| provider.kind().name())
+            .map(|provider| provider.display_name())
             .collect::<Vec<_>>();
         if names.is_empty() {
             crate::provider::Kind::LMStudio.name().into()
@@ -223,6 +292,15 @@ impl<B: Backend> Engine<B> {
                 if entry.binding.kind == crate::provider::Kind::Hermes {
                     bail!(
                         "Hermes recovery is pending; finish recovery before changing its configuration"
+                    );
+                }
+                if entry.binding.kind == crate::provider::Kind::Custom {
+                    let name = original
+                        .map(|p| p.display_name())
+                        .unwrap_or(&entry.binding.id);
+                    bail!(
+                        "{name} recovery is pending; finish restoring this engine before changing \
+                         its settings"
                     );
                 }
                 if let (
@@ -327,6 +405,7 @@ impl<B: Backend> Engine<B> {
                 crate::recovery::Payload::Ollama(snapshot) => snapshot.units() == 0,
                 crate::recovery::Payload::Process(snapshot) => snapshot.units() == 0,
                 crate::recovery::Payload::Hermes(snapshot) => !snapshot.held(),
+                crate::recovery::Payload::Custom(snapshot) => !snapshot.held(),
             })
         })
     }
@@ -355,6 +434,7 @@ impl<B: Backend> Engine<B> {
                 crate::recovery::Payload::Ollama(snapshot) => ollama |= snapshot.units() > 0,
                 crate::recovery::Payload::Process(_) => (),
                 crate::recovery::Payload::Hermes(_) => (),
+                crate::recovery::Payload::Custom(_) => (),
             }
         }
         let lm = if lm { self.backend.captured_bytes() } else { 0 };
@@ -405,15 +485,36 @@ impl<B: Backend> Engine<B> {
             },
         )
     }
+    pub fn provider_pending_id(&self, id: &str) -> bool {
+        self.recovery.as_ref().is_some_and(|journal| {
+            journal
+                .providers
+                .iter()
+                .any(|entry| entry.binding.id == id && !entry.restore_complete)
+        })
+    }
     pub fn settings_changed(&mut self) {
         if !self.provider_pending(crate::provider::Kind::Ollama) {
             self.ollama_runtime = Default::default();
         }
         if !self.provider_pending(crate::provider::Kind::Process) {
             self.process_runtime = Default::default();
+            self.process_runtime.set_claims(self.claims.clone());
         }
         if !self.provider_pending(crate::provider::Kind::Hermes) {
             self.hermes_runtime = Default::default();
+        }
+        let pending_ids: std::collections::BTreeSet<String> = self
+            .recovery
+            .as_ref()
+            .into_iter()
+            .flat_map(|journal| journal.providers.iter())
+            .filter(|entry| !entry.restore_complete)
+            .map(|entry| entry.binding.id.clone())
+            .collect();
+        self.custom_runtime.clear_except(&pending_ids);
+        if let Ok(mut guard) = self.claims.lock() {
+            guard.release_except(&pending_ids);
         }
         self.retry_providers();
         self.retry_at = 0.;
@@ -482,6 +583,9 @@ impl<B: Backend> Engine<B> {
                         } else {
                             snapshot.pause_complete = false;
                         }
+                    }
+                    crate::recovery::Payload::Custom(snapshot) => {
+                        snapshot.pause_complete = false;
                     }
                 }
             }

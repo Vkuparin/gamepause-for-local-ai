@@ -193,56 +193,93 @@ fn listed(s: &Shared, provider: &crate::config::Provider) -> bool {
 pub(super) fn provider_status(s: &Shared) -> Vec<(String, &'static str, Tone)> {
     use crate::control::Activity;
     use crate::coordinator::State;
+    use crate::provider::Kind;
     let activity = if s.verifying {
         Activity::Verifying
     } else {
         s.activity
     };
-    [
-        crate::provider::Kind::LMStudio,
-        crate::provider::Kind::Ollama,
-        crate::provider::Kind::Hermes,
-        crate::provider::Kind::Process,
-    ]
-    .into_iter()
-    .filter_map(|kind| s.config.providers.iter().find(|p| p.kind() == kind))
-    .filter(|p| {
-        (p.enabled() || (p.kind() == crate::provider::Kind::Hermes && s.provider_pending(p.kind())))
-            && listed(s, p)
-    })
-    .map(|p| {
+    let mut rows: Vec<(String, &'static str, Tone)> =
+        [Kind::LMStudio, Kind::Ollama, Kind::Hermes, Kind::Process]
+            .into_iter()
+            .filter_map(|kind| s.config.providers.iter().find(|p| p.kind() == kind))
+            .filter(|p| {
+                (p.enabled() || (p.kind() == Kind::Hermes && s.provider_pending(p.kind())))
+                    && listed(s, p)
+            })
+            .map(|p| {
+                let report = s
+                    .provider_statuses
+                    .iter()
+                    .find(|r| r.id == p.id() && r.kind == p.kind());
+                let state = report.map(|r| r.state);
+                let absent = report.is_some_and(|r| r.note == crate::ollama_session::NOT_RUNNING);
+                let (text, tone) = match (state, activity) {
+                    (Some(State::Paused | State::Restored), _) if absent => {
+                        ("Not running", Tone::Neutral)
+                    }
+                    (Some(State::Failed), _) => ("Something went wrong", Tone::Error),
+                    (Some(State::Deferred), _) => ("Waiting", Tone::Busy),
+                    (Some(State::Pausing), _) => ("Pausing AI", Tone::Busy),
+                    (Some(State::Restoring), _) => ("Resuming AI", Tone::Busy),
+                    // A report from the previous session can outlive the start of new work.
+                    (
+                        None | Some(State::Restored),
+                        Activity::Capturing | Activity::WaitingForInference | Activity::Unloading,
+                    ) => ("Pausing AI", Tone::Busy),
+                    (None | Some(State::Paused), Activity::Restoring) => {
+                        ("Resuming AI", Tone::Busy)
+                    }
+                    (_, Activity::Verifying) => ("Testing", Tone::Busy),
+                    (Some(State::Paused), _) if p.kind() == Kind::Hermes => {
+                        ("Local runtime paused", Tone::Success)
+                    }
+                    (Some(State::Paused), _) => ("Models unloaded successfully", Tone::Success),
+                    (Some(State::Restored), _) => ("Models restored", Tone::Success),
+                    (_, Activity::Unknown | Activity::DetectionUnavailable) => {
+                        ("Waiting for game detection", Tone::Neutral)
+                    }
+                    // "Ready" claims the app is there to be paused.
+                    _ if !app_running(s, p.kind()) => ("Not running", Tone::Neutral),
+                    _ => ("Ready", Tone::Success),
+                };
+                (format!("{}:", p.kind().name()), text, tone)
+            })
+            .collect();
+
+    // Custom engines are iterated by provider ID, never find-first-by-kind,
+    // and use factual process-lifecycle wording (never model-unload/VRAM claims).
+    for provider in s
+        .config
+        .providers
+        .iter()
+        .filter(|p| p.kind() == Kind::Custom && (p.enabled() || s.provider_pending_id(p.id())))
+    {
         let report = s
             .provider_statuses
             .iter()
-            .find(|r| r.id == p.id() && r.kind == p.kind());
+            .find(|r| r.id == provider.id() && r.kind == Kind::Custom);
         let state = report.map(|r| r.state);
-        let absent = report.is_some_and(|r| r.note == crate::ollama_session::NOT_RUNNING);
+        let note = report.map_or("", |r| r.note.as_str());
+        let absent = note.contains("not running at capture");
+        let process_only = note.contains("process-verified");
         let (text, tone) = match (state, activity) {
-            (Some(State::Paused | State::Restored), _) if absent => ("Not running", Tone::Neutral),
-            (Some(State::Failed), _) => ("Something went wrong", Tone::Error),
-            (Some(State::Deferred), _) => ("Waiting", Tone::Busy),
-            (Some(State::Pausing), _) => ("Pausing AI", Tone::Busy),
-            (Some(State::Restoring), _) => ("Resuming AI", Tone::Busy),
-            // A report from the previous session can outlive the start of new work.
-            (
-                None | Some(State::Restored),
-                Activity::Capturing | Activity::WaitingForInference | Activity::Unloading,
-            ) => ("Pausing AI", Tone::Busy),
-            (None | Some(State::Paused), Activity::Restoring) => ("Resuming AI", Tone::Busy),
+            (Some(State::Failed), _) => ("Recovery required", Tone::Error),
+            (Some(State::Deferred), _) => ("Waiting for inference", Tone::Busy),
+            (Some(State::Pausing), _) => ("Pausing", Tone::Busy),
+            (Some(State::Restoring), _) => ("Starting", Tone::Busy),
+            (Some(State::Paused), _) if absent => ("Not running", Tone::Neutral),
+            (Some(State::Paused), _) => ("Stopped for gaming", Tone::Success),
+            (Some(State::Restored), _) if absent => ("Not running", Tone::Neutral),
+            (Some(State::Restored), _) if process_only => ("Process running", Tone::Success),
+            (Some(State::Restored), _) => ("Ready (probe passed)", Tone::Success),
             (_, Activity::Verifying) => ("Testing", Tone::Busy),
-            (Some(State::Paused), _) if p.kind() == crate::provider::Kind::Hermes => {
-                ("Local runtime paused", Tone::Success)
-            }
-            (Some(State::Paused), _) => ("Models unloaded successfully", Tone::Success),
-            (Some(State::Restored), _) => ("Models restored", Tone::Success),
             (_, Activity::Unknown | Activity::DetectionUnavailable) => {
                 ("Waiting for game detection", Tone::Neutral)
             }
-            // "Ready" claims the app is there to be paused.
-            _ if !app_running(s, p.kind()) => ("Not running", Tone::Neutral),
-            _ => ("Ready", Tone::Success),
+            (None | Some(State::Uncaptured), _) => ("Not checked", Tone::Neutral),
         };
-        (format!("{}:", p.kind().name()), text, tone)
-    })
-    .collect()
+        rows.push((format!("{}:", provider.display_name()), text, tone));
+    }
+    rows
 }

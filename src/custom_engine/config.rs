@@ -117,6 +117,11 @@ pub struct CustomProfile {
     /// explicit selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop: Option<StopMethod>,
+    /// Explicit opt-in for `StopMethod::Terminate` to stop verified child
+    /// processes rooted at `target_exe` (needed for multi-process engines such
+    /// as Basalt where the launcher spawns Python/worker descendants).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_descendants: bool,
     /// Explicit permission to pause without a busy probe. Does not override
     /// configured probe failures.
     #[serde(default)]
@@ -156,6 +161,7 @@ const MAX_PROBE_PATH_CHARS: usize = 512;
 const MAX_BUSY_FIELDS: usize = 16;
 const MAX_FIELD_DEPTH: usize = 8;
 const MAX_FIELD_KEY_CHARS: usize = 128;
+const MAX_PROBE_TEXT_CHARS: usize = 256;
 const MAX_SEALED_BEARER_CHARS: usize = 4096;
 
 /// Executables that are generic hosts rather than an engine instance.
@@ -213,6 +219,7 @@ impl CustomProfile {
             "Startup script",
             Some(LAUNCH_EXTENSIONS),
         )?;
+        validate_launcher_path_chars(&self.launcher.path, "Startup script")?;
         if forbidden_name(&self.launcher.path, FORBIDDEN_HELPER_NAMES) {
             bail!("Startup script must not target WSL or GamePause");
         }
@@ -222,6 +229,7 @@ impl CustomProfile {
         match &self.stop {
             Some(StopMethod::Command { path, working_dir }) => {
                 validate_local_path(path, "Stop script", Some(LAUNCH_EXTENSIONS))?;
+                validate_launcher_path_chars(path, "Stop script")?;
                 if forbidden_name(path, FORBIDDEN_HELPER_NAMES) {
                     bail!("Stop script must not target WSL or GamePause");
                 }
@@ -247,9 +255,19 @@ impl CustomProfile {
         }
         match &self.ready {
             Some(ReadyProbe::HttpStatus { path }) => validate_probe_path(path)?,
-            Some(ReadyProbe::JsonEquals { path, field, .. }) => {
+            Some(ReadyProbe::JsonEquals {
+                path,
+                field,
+                expected,
+            }) => {
                 validate_probe_path(path)?;
                 validate_field_path(field)?;
+                if let ProbeValue::Text(text) = expected
+                    && (text.chars().count() > MAX_PROBE_TEXT_CHARS
+                        || text.chars().any(char::is_control))
+                {
+                    bail!("Ready probe expected text is too long or contains control characters");
+                }
             }
             None => {}
         }
@@ -337,6 +355,12 @@ fn validate_local_path(value: &str, field: &str, extensions: Option<&[&str]>) ->
     Ok(())
 }
 
+fn validate_launcher_path_chars(path: &str, field: &str) -> Result<()> {
+    let kind = super::launch::launcher_kind(path)?;
+    super::launch::check_path(path, kind.is_script())
+        .map_err(|err| anyhow::anyhow!("{field}: {err}"))
+}
+
 fn forbidden_name(path: &str, names: &[&str]) -> bool {
     let tail = path.rsplit(['\\', '/']).next().unwrap_or_default();
     names.iter().any(|name| name.eq_ignore_ascii_case(tail))
@@ -372,10 +396,9 @@ pub(super) fn validate_probe_path(value: &str) -> Result<()> {
     if !value.starts_with('/') {
         bail!("Probe path must start with a single '/'");
     }
-    if value
-        .chars()
-        .any(|c| c.is_control() || matches!(c, '\\' | '?' | '#' | '%'))
-    {
+    if value.chars().any(|c| {
+        !c.is_ascii() || c.is_control() || c.is_whitespace() || matches!(c, '\\' | '?' | '#' | '%')
+    }) {
         bail!("Probe path contains unsupported characters");
     }
     let body = &value[1..];

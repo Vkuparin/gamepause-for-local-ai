@@ -666,7 +666,9 @@ fn ollama_only_core_actions_and_independent_recovery_edit_state() {
         match provider {
             config::Provider::LMStudio { enabled, .. } => *enabled = false,
             config::Provider::Ollama { enabled, .. } => *enabled = true,
-            config::Provider::Process { .. } | config::Provider::Hermes { .. } => (),
+            config::Provider::Process { .. }
+            | config::Provider::Hermes { .. }
+            | config::Provider::Custom { .. } => (),
         }
     }
     shared.config.validate().unwrap();
@@ -1404,4 +1406,205 @@ fn worker_log_identifies_the_build_and_surfaces_write_failures() {
         std::process::id()
     )));
     fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn check_and_verify_custom_engine_enforce_guards_revision_and_coalescing() {
+    let mut config = Config {
+        advanced_settings_visible: false,
+        ..Default::default()
+    };
+    config.providers.push(config::Provider::Custom {
+        id: "basalt-1".into(),
+        enabled: false,
+        profile: Box::new(crate::custom_engine::CustomProfile {
+            name: "Basalt".into(),
+            preset: crate::custom_engine::Preset::Basalt,
+            target_exe: r"C:\AI\basalt\basalt.exe".into(),
+            launcher: crate::custom_engine::Launcher {
+                path: r"C:\AI\basalt\start.bat".into(),
+                working_dir: None,
+            },
+            stop: Some(crate::custom_engine::StopMethod::Terminate),
+            stop_descendants: false,
+            allow_unmonitored_interrupt: true,
+            accept_launcher_model_state: true,
+            endpoint: None,
+            busy: None,
+            ready: None,
+            startup_timeout_secs: 180,
+            stop_timeout_secs: 15,
+        }),
+    });
+    let state = Arc::new(Mutex::new(Shared {
+        config: config.clone(),
+        active_mode: true,
+        discovery_ready: true,
+        detection_ok: true,
+        settings_revision: 4,
+        ..Default::default()
+    }));
+    let (tx, rx) = mpsc::channel();
+
+    // Hidden Advanced refuses both Check and Verify.
+    request_check_custom(&state, &tx, "basalt-1".into(), 4);
+    assert!(rx.try_recv().is_err());
+    request_verify_custom(&state, &tx, "basalt-1".into(), 4);
+    assert!(rx.try_recv().is_err());
+
+    // Show Advanced: stale revision is refused; valid revision succeeds and coalesces duplicates.
+    state.lock().unwrap().config.advanced_settings_visible = true;
+    request_check_custom(&state, &tx, "basalt-1".into(), 3);
+    assert!(rx.try_recv().is_err());
+    request_check_custom(&state, &tx, "basalt-1".into(), 4);
+    assert!(rx.try_recv().is_ok());
+    request_check_custom(&state, &tx, "basalt-1".into(), 4);
+    assert!(
+        rx.try_recv().is_err(),
+        "duplicate check for same custom ID must coalesce"
+    );
+
+    // Disabled profile cannot run live Verify, even with Advanced visible.
+    request_verify_custom(&state, &tx, "basalt-1".into(), 4);
+    assert!(rx.try_recv().is_err());
+
+    // Worker-side Engine::verify_custom_engine also refuses disabled/observe/running-game and clears scope.
+    let dir = std::env::temp_dir().join(format!("gamepause-custom-verify-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let mut engine = Engine::new(
+        config.clone(),
+        OptionalBackend::new(config.clone(), None),
+        dir.join("state.json"),
+    )
+    .unwrap();
+    let disabled_report = engine.verify_custom_engine("basalt-1", &mut || false);
+    assert!(!disabled_report.ok);
+    assert!(disabled_report.summary.contains("Enable"));
+
+    // Enable profile, then test with active game guard returning true -> refused cleanly.
+    if let config::Provider::Custom { enabled, .. } = &mut engine.config.providers[4] {
+        *enabled = true;
+    }
+    let game_report = engine.verify_custom_engine("basalt-1", &mut || true);
+    assert!(!game_report.ok);
+    assert!(game_report.summary.contains("game is running"));
+
+    // Observe mode refused cleanly.
+    engine.config.mode = "observe".into();
+    let observe_report = engine.verify_custom_engine("basalt-1", &mut || false);
+    assert!(!observe_report.ok);
+    assert!(observe_report.summary.contains("observe"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn status_payload_preserves_stable_contract_and_reports_pending_custom_recovery() {
+    let dir =
+        std::env::temp_dir().join(format!("gamepause-status-contract-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut config = Config::default();
+    let profile = crate::custom_engine::CustomProfile {
+        name: "Basalt".into(),
+        preset: crate::custom_engine::Preset::Basalt,
+        target_exe: r"C:\AI\basalt\basalt.exe".into(),
+        launcher: crate::custom_engine::Launcher {
+            path: r"C:\AI\basalt\start.bat".into(),
+            working_dir: None,
+        },
+        stop: Some(crate::custom_engine::StopMethod::Terminate),
+        stop_descendants: true,
+        allow_unmonitored_interrupt: true,
+        accept_launcher_model_state: true,
+        endpoint: None,
+        busy: None,
+        ready: None,
+        startup_timeout_secs: 180,
+        stop_timeout_secs: 15,
+    };
+    config.providers.push(config::Provider::Custom {
+        id: "basalt-1".into(),
+        enabled: true,
+        profile: Box::new(profile),
+    });
+    let hex = "ab".repeat(32);
+    let snap = crate::custom_engine::Snapshot {
+        version: 1,
+        provider_id: "basalt-1".into(),
+        target_exe: r"C:\AI\basalt\basalt.exe".into(),
+        sealed_profile: hex.clone(),
+        original_pid: 4242,
+        original_created_at: 7,
+        captured_descendants: Vec::new(),
+        sealed_launch: hex.clone(),
+        sealed_stop: hex.clone(),
+        sealed_evidence: hex.clone(),
+        sealed_stop_evidence: String::new(),
+        launch_receipt: None,
+        stop_receipt: None,
+        replacement: None,
+        stage: crate::custom_engine::Stage::StoppedVerified,
+        pause_complete: true,
+    };
+    let journal = crate::recovery::Journal {
+        schema: 3,
+        session: crate::recovery::Session {
+            games: Vec::new(),
+            intent: crate::recovery::Intent::Pause,
+        },
+        providers: vec![crate::recovery::Entry {
+            binding: crate::custom_engine::binding("basalt-1"),
+            payload: crate::recovery::Payload::Custom(snap),
+            restore_complete: false,
+        }],
+    };
+    let state_path = dir.join("state.json");
+    config::write_json(&state_path, &journal).unwrap();
+
+    // Load Engine cold (before any coordinator tick): status_payload must expose
+    // all 8 stable supervisor keys AND list basalt-1 under pending_providers.
+    let engine = Engine::new(
+        config.clone(),
+        OptionalBackend::new(config, None),
+        state_path,
+    )
+    .unwrap();
+    assert!(engine.provider_statuses.is_empty());
+    let payload = status_payload(&engine, &[], 0, &std::collections::BTreeMap::new(), 0);
+
+    for required_key in [
+        "automation_enabled",
+        "detection_disabled",
+        "mode",
+        "manual_pause",
+        "active_games",
+        "last_error",
+        "discovery_errors",
+        "recovery_pending",
+        "pending_providers",
+        "provider_outcomes",
+    ] {
+        assert!(
+            payload.get(required_key).is_some(),
+            "missing required status.json key: {required_key}"
+        );
+    }
+    assert_eq!(payload["recovery_pending"], true);
+    let pending = payload["pending_providers"].as_array().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["id"], "basalt-1");
+    assert_eq!(pending[0]["kind"], "custom");
+    assert_eq!(pending[0]["pause_complete"], true);
+    assert_eq!(pending[0]["restore_complete"], false);
+
+    // Ensure no file paths or sealed hex leaked into pending_providers.
+    let serialized = serde_json::to_string(&pending).unwrap();
+    assert!(!serialized.contains("basalt.exe"));
+    assert!(!serialized.contains("start.bat"));
+    assert!(!serialized.contains(&hex));
+
+    let _ = fs::remove_dir_all(&dir);
 }

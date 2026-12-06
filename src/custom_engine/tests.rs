@@ -45,6 +45,7 @@ fn valid_profile() -> CustomProfile {
             path: r"C:\AI\basalt\stop.bat".into(),
             working_dir: Some(r"C:\AI\basalt".into()),
         }),
+        stop_descendants: false,
         allow_unmonitored_interrupt: false,
         accept_launcher_model_state: false,
         endpoint: Some(Endpoint {
@@ -344,6 +345,7 @@ fn probe_paths_reject_dangerous_forms() {
         "/v1#frag",
         "/v1\\requests",
         "/v1/\u{0}requests",
+        "/v1/my path",
         "/v1/",
     ];
     for path in invalid {
@@ -363,7 +365,7 @@ fn probe_paths_reject_dangerous_forms() {
             "ready path {path:?} must be rejected"
         );
     }
-    for path in ["/", "/v1/requests", "/health", "/v1/my path"] {
+    for path in ["/", "/v1/requests", "/health", "/v1/status-check"] {
         let mut profile = valid_profile();
         profile.busy = Some(BusyProbe::JsonAllZero {
             path: path.into(),
@@ -523,15 +525,32 @@ fn preset_templates_are_pure_and_incomplete() {
     assert!(generic.target_exe.is_empty());
     assert!(generic.launcher.path.is_empty());
 
-    // Basalt: suggested editable address only; nothing claimed or prefilled.
+    // Basalt: suggested editable address + live-observed v0.7.0 read-only probes
+    // (/v1/status concurrency.running/queued and /health 200); stop method,
+    // stop_descendants and acknowledgments stay off until the user chooses them.
     let basalt = PresetTemplate::basalt().draft_profile();
     assert_eq!(basalt.name, "Basalt");
     let endpoint = basalt.endpoint.as_ref().unwrap();
     assert_eq!(endpoint.address, "127.0.0.1:8080");
     assert!(endpoint.sealed_bearer.is_none());
-    assert!(basalt.busy.is_none());
-    assert!(basalt.ready.is_none());
+    assert_eq!(
+        basalt.busy,
+        Some(BusyProbe::JsonAllZero {
+            path: "/v1/status".into(),
+            fields: vec![
+                vec!["concurrency".into(), "running".into()],
+                vec!["concurrency".into(), "queued".into()],
+            ],
+        })
+    );
+    assert_eq!(
+        basalt.ready,
+        Some(ReadyProbe::HttpStatus {
+            path: "/health".into(),
+        })
+    );
     assert!(basalt.stop.is_none());
+    assert!(!basalt.stop_descendants);
     assert!(!basalt.allow_unmonitored_interrupt);
     assert!(!basalt.accept_launcher_model_state);
 
@@ -791,6 +810,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use super::launch::{FileFingerprint, LauncherEvidence};
 use super::native::{WindowsEngineOs, resolve_plan};
 use super::target::{
     Candidate, Captured, Confirmation, EngineOs, Helper, HelperState, Observation, StopResult,
@@ -806,14 +826,20 @@ struct FakeOs {
     observed: Vec<String>,
     launch_result: Result<Launch, String>,
     children_result: Result<Vec<Found>, String>,
+    descendants_result: Option<Result<Vec<Found>, String>>,
+    descendants_by_pid: std::collections::BTreeMap<u32, Vec<Found>>,
     started: Vec<(String, Option<String>)>,
     start_result: Result<(), String>,
     helper_result: Result<HelperState, String>,
     terminated: Vec<(u32, Option<Launch>)>,
     terminate_result: Result<(), String>,
     alive_result: Result<bool, String>,
+    alive_pids: Option<std::collections::BTreeSet<u32>>,
     launched: Vec<LauncherPlan>,
     launch_engine_result: Result<(), String>,
+    listener_result: Result<Vec<u32>, String>,
+    resolve_fail: std::collections::BTreeSet<String>,
+    fingerprints: std::collections::BTreeMap<String, FileFingerprint>,
 }
 
 impl FakeOs {
@@ -826,14 +852,20 @@ impl FakeOs {
                 directory: String::new(),
             }),
             children_result: Ok(Vec::new()),
+            descendants_result: None,
+            descendants_by_pid: std::collections::BTreeMap::new(),
             started: Vec::new(),
             start_result: Ok(()),
             helper_result: Ok(HelperState::Exited(0)),
             terminated: Vec::new(),
             terminate_result: Ok(()),
             alive_result: Ok(false),
+            alive_pids: None,
             launched: Vec::new(),
             launch_engine_result: Ok(()),
+            listener_result: Ok(Vec::new()),
+            resolve_fail: std::collections::BTreeSet::new(),
+            fingerprints: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -846,10 +878,22 @@ impl EngineOs for FakeOs {
     fn launch_details(&mut self, _found: &Found) -> anyhow::Result<Launch> {
         self.launch_result.clone().map_err(anyhow::Error::msg)
     }
-    fn children(&mut self, _pid: u32) -> anyhow::Result<Vec<Found>> {
+    fn children(&mut self, _parent: &Found) -> anyhow::Result<Vec<Found>> {
         self.children_result.clone().map_err(anyhow::Error::msg)
     }
-    fn alive(&mut self, _found: &Found) -> anyhow::Result<bool> {
+    fn descendants(&mut self, parent: &Found) -> anyhow::Result<Vec<Found>> {
+        if let Some(list) = self.descendants_by_pid.get(&parent.pid) {
+            return Ok(list.clone());
+        }
+        match &self.descendants_result {
+            Some(result) => result.clone().map_err(anyhow::Error::msg),
+            None => self.children(parent),
+        }
+    }
+    fn alive(&mut self, found: &Found) -> anyhow::Result<bool> {
+        if let Some(pids) = &self.alive_pids {
+            return Ok(pids.contains(&found.pid));
+        }
         self.alive_result.clone().map_err(anyhow::Error::msg)
     }
     fn terminate(&mut self, found: &Found, expected: Option<&Launch>) -> anyhow::Result<()> {
@@ -884,7 +928,55 @@ impl EngineOs for FakeOs {
         self.helper_result.clone().map_err(anyhow::Error::msg)
     }
     fn listener_owners(&mut self, _port: u16) -> anyhow::Result<Vec<u32>> {
-        Ok(Vec::new())
+        self.listener_result.clone().map_err(anyhow::Error::msg)
+    }
+    fn resolve_launcher(
+        &mut self,
+        path: &str,
+        working_dir: Option<&str>,
+    ) -> anyhow::Result<(LauncherPlan, LauncherEvidence)> {
+        if self.resolve_fail.contains(path) {
+            anyhow::bail!("simulated missing launcher: {path}");
+        }
+        let kind = launcher_kind(path)?;
+        check_path(path, kind.is_script())?;
+        let launcher = PathBuf::from(path);
+        let working_dir = match working_dir {
+            Some(dir) => PathBuf::from(dir),
+            None => default_working_dir(&launcher)?,
+        };
+        let interpreter = match kind {
+            LauncherKind::Executable => None,
+            LauncherKind::Batch | LauncherKind::CommandScript => {
+                Some(PathBuf::from(r"C:\Windows\System32\cmd.exe"))
+            }
+            LauncherKind::PowerShellScript => Some(PathBuf::from(
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            )),
+        };
+        let fingerprint = self
+            .fingerprints
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| FileFingerprint {
+                size: 128,
+                modified: 1_700_000_000,
+                content: kind.is_script().then(|| "a".repeat(64)),
+                identity: (1, 100),
+            });
+        Ok((
+            LauncherPlan {
+                kind,
+                launcher: launcher.clone(),
+                working_dir: working_dir.clone(),
+                interpreter,
+            },
+            LauncherEvidence {
+                launcher,
+                working_dir,
+                fingerprint,
+            },
+        ))
     }
 }
 
@@ -914,6 +1006,7 @@ fn profile_with(stop: StopMethod) -> CustomProfile {
             working_dir: None,
         },
         stop: Some(stop),
+        stop_descendants: false,
         allow_unmonitored_interrupt: true,
         accept_launcher_model_state: true,
         endpoint: None,
@@ -1072,11 +1165,21 @@ fn stop_never_touches_anything_unprovable() {
     os.observation = Observation::One(found.clone());
     os.children_result = Err("children unreadable".into());
     assert!(stop_target(&mut os, &profile, &captured).is_err());
-    // Live children: refused, termination not attempted.
+    // Live children: refused for Terminate, allowed for user-provided Command.
     let mut os = FakeOs::new();
     os.observation = Observation::One(found.clone());
     os.children_result = Ok(vec![fixture_found(200, 1, r"C:\AI\engine\worker.exe")]);
     assert!(stop_target(&mut os, &profile, &captured).is_err());
+    assert!(os.terminated.is_empty());
+
+    let cmd_profile = profile_with(StopMethod::Command {
+        path: r"C:\AI\engine\stop.bat".into(),
+        working_dir: None,
+    });
+    assert!(matches!(
+        stop_target(&mut os, &cmd_profile, &captured).unwrap(),
+        StopResult::CommandIssued(_)
+    ));
     assert!(os.terminated.is_empty());
 }
 
@@ -1162,10 +1265,15 @@ fn successful_command_dispatch_is_not_confirmation() {
         confirm_stop(&mut os, &profile, &captured, &helper).unwrap(),
         Confirmation::Running
     );
-    // Exited 0 but the instance is still there: hold, never terminate.
+    // Exited 0 but the instance is still there: CommandExitedStillRunning
+    // (never falls back to termination; adapter enforces stop_timeout_secs).
     let mut os = FakeOs::new();
     os.observation = Observation::One(fixture_found(100, 555, r"C:\AI\engine\engine.exe"));
-    assert!(confirm_stop(&mut os, &profile, &captured, &helper).is_err());
+    assert_eq!(
+        confirm_stop(&mut os, &profile, &captured, &helper).unwrap(),
+        Confirmation::CommandExitedStillRunning
+    );
+    assert!(os.terminated.is_empty());
     // Exited 0 and the instance is gone: stopped.
     let mut os = FakeOs::new();
     os.observation = Observation::Absent;
@@ -2040,7 +2148,7 @@ impl EngineOs for ProbeOs {
     fn launch_details(&mut self, _found: &Found) -> anyhow::Result<Launch> {
         unimplemented!("a probe never reads launch details");
     }
-    fn children(&mut self, _pid: u32) -> anyhow::Result<Vec<Found>> {
+    fn children(&mut self, _parent: &Found) -> anyhow::Result<Vec<Found>> {
         unimplemented!("a probe never walks children");
     }
     fn alive(&mut self, _found: &Found) -> anyhow::Result<bool> {
@@ -2580,7 +2688,7 @@ fn diagnostics_carry_no_headers_bodies_or_tokens() {
 }
 
 #[test]
-fn ready_http_status_maps_only_200_to_ready_and_5xx_to_not_ready() {
+fn ready_http_status_maps_200_to_ready_503_to_not_ready_and_other_errors_to_unknown() {
     let recorder = Recorder::start(vec![
         Scripted::new(200, b"ok".to_vec()),
         Scripted::new(503, b"loading".to_vec()),
@@ -2602,17 +2710,13 @@ fn ready_http_status_maps_only_200_to_ready_and_5xx_to_not_ready() {
         probe.ready(&profile, &mut os, 4242).observation,
         ReadyObservation::Ready
     );
-    // A 5xx is the server explicitly reporting it cannot serve yet.
+    // 503 Service Unavailable is documented loading / not-ready evidence.
     assert_eq!(
         probe.ready(&profile, &mut os, 4242).observation,
         ReadyObservation::NotReady
     );
-    assert_eq!(
-        probe.ready(&profile, &mut os, 4242).observation,
-        ReadyObservation::NotReady
-    );
-    // Everything else says nothing about engine state.
-    for _ in 0..3 {
+    // 500 and 4xx errors say nothing reliable about engine readiness.
+    for _ in 0..4 {
         assert_eq!(
             probe.ready(&profile, &mut os, 4242).observation,
             ReadyObservation::Unknown(ProbeCategory::HttpStatus)
@@ -2755,28 +2859,110 @@ fn ready_json_equals_malformed_payload_is_unknown() {
     recorder.join();
 }
 
+#[test]
+fn drive_root_rejects_unc_and_non_drive_paths() {
+    use super::native::drive_root;
+    assert_eq!(
+        drive_root(Path::new(r"\\?\C:\AI\start.bat")).as_deref(),
+        Some(r"C:\")
+    );
+    assert_eq!(
+        drive_root(Path::new(r"D:\AI\start.bat")).as_deref(),
+        Some(r"D:\")
+    );
+    assert_eq!(
+        drive_root(Path::new(r"\\?\UNC\server\share\start.bat")),
+        None
+    );
+    assert_eq!(drive_root(Path::new(r"\\server\share\start.bat")), None);
+    assert_eq!(drive_root(Path::new(r"relative\start.bat")), None);
+}
+
+#[test]
+fn config_rejects_script_metacharacters_and_oversized_ready_text() {
+    let mut profile = valid_profile();
+    profile.launcher.path = r"C:\AI\a&b\start.bat".into();
+    assert!(profile.validate().is_err());
+
+    let mut profile = valid_profile();
+    profile.stop = Some(StopMethod::Command {
+        path: r"C:\AI\stop%1.cmd".into(),
+        working_dir: None,
+    });
+    assert!(profile.validate().is_err());
+
+    let mut profile = valid_profile();
+    profile.ready = Some(ReadyProbe::JsonEquals {
+        path: "/health".into(),
+        field: vec!["status".into()],
+        expected: ProbeValue::Text("x".repeat(300)),
+    });
+    assert!(profile.validate().is_err());
+}
+
 // ===================================================================
 // Ticket-05: the checkpointed custom-engine session adapter.
 // ===================================================================
 use super::session::{PAYLOAD_VERSION, VERSION};
-use super::{Adapter, ClaimBoundary, NoClaims, Receipt, Replacement, Snapshot, Stage};
-use crate::coordinator::Runtime;
+use super::{
+    Adapter, ClaimBoundary, Clock, NoClaims, Receipt, RefuseClaims, Replacement, Snapshot, Stage,
+    binding as custom_binding_for,
+};
+use crate::coordinator::{Coordinator, Runtime, State, Step, Store};
+use crate::discovery::Game;
 use crate::process_session::seal;
-use crate::provider::{Guarantee, Kind};
-use crate::recovery::{Binding, Entry, Intent};
+use crate::provider::Guarantee;
+use crate::recovery::{Binding, Entry, Intent, Journal};
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Deterministic test clock for drain, stop and startup timeouts.
+#[derive(Clone, Default)]
+struct FakeClock(Rc<Cell<Duration>>);
+impl FakeClock {
+    fn advance(&self, delta: Duration) {
+        self.0.set(self.0.get() + delta);
+    }
+}
+impl Clock for FakeClock {
+    fn now(&self) -> Duration {
+        self.0.get()
+    }
+}
+
+/// In-memory coordinator store that records writes and can inject save failures.
+#[derive(Default)]
+struct MemoryStore {
+    saved: Option<Journal<Snapshot>>,
+    saves: usize,
+    fail_next: bool,
+}
+impl Store<Snapshot> for MemoryStore {
+    fn save(&mut self, journal: Option<&Journal<Snapshot>>) -> anyhow::Result<()> {
+        if self.fail_next {
+            self.fail_next = false;
+            anyhow::bail!("simulated disk write failure");
+        }
+        self.saves += 1;
+        self.saved = journal.cloned();
+        Ok(())
+    }
+}
+
+fn fixture_game() -> Game {
+    Game {
+        name: "Fixture Game".into(),
+        launcher: "custom".into(),
+        identity: "fixture".into(),
+        path: r"C:\Games\Fixture\game.exe".into(),
+    }
+}
 
 /// A custom-engine binding that satisfies [`Adapter::new`]'s checks: the fixed
 /// route, the payload version and the process-relaunch guarantee.
 fn custom_binding() -> Binding {
-    Binding {
-        id: "custom-fixture".into(),
-        kind: Kind::Custom,
-        endpoint: super::ROUTE.into(),
-        configured_endpoint: super::ROUTE.into(),
-        payload_version: PAYLOAD_VERSION,
-        guarantee: Guarantee::ProcessRelaunch,
-    }
+    custom_binding_for("custom-fixture")
 }
 
 /// A profile with a local endpoint but no probes, so the busy gate resolves to
@@ -2802,11 +2988,22 @@ fn synthetic_snapshot(stage: Stage) -> Snapshot {
         sealed_profile: hex.clone(),
         original_pid: if absent { 0 } else { 4242 },
         original_created_at: if absent { 0 } else { 7 },
+        captured_descendants: Vec::new(),
         sealed_launch: if absent { String::new() } else { hex.clone() },
         sealed_stop: hex.clone(),
-        sealed_evidence: hex,
+        sealed_evidence: if absent { String::new() } else { hex },
+        sealed_stop_evidence: String::new(),
         launch_receipt: None,
-        replacement: None,
+        stop_receipt: None,
+        replacement: if stage == Stage::ReadyVerified {
+            Some(Replacement {
+                pid: 4242,
+                created_at: 7,
+                path: r"C:\AI\engine\engine.exe".into(),
+            })
+        } else {
+            None
+        },
         stage,
         pause_complete: false,
     }
@@ -2818,7 +3015,7 @@ struct RecordingClaims {
     calls: Arc<AtomicUsize>,
 }
 impl ClaimBoundary for RecordingClaims {
-    fn claim(&self, _binding: &Binding) -> anyhow::Result<()> {
+    fn claim(&self, _binding: &Binding, _profile: &CustomProfile) -> anyhow::Result<()> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -2917,13 +3114,24 @@ fn snapshot_validate_rejects_forged_and_inconsistent_states() {
     s.sealed_launch = String::new();
     assert!(s.validate().is_err());
 
-    // pause_complete is forged before the terminal stage, and legal only there.
+    // pause_complete is legal for terminal pause stages (StoppedVerified and Absent).
     let mut s = synthetic_snapshot(Stage::Captured);
     s.pause_complete = true;
     assert!(s.validate().is_err());
     let mut s = synthetic_snapshot(Stage::StoppedVerified);
     s.pause_complete = true;
     assert!(s.validate().is_ok());
+    let mut s = synthetic_snapshot(Stage::Absent);
+    s.pause_complete = true;
+    assert!(s.validate().is_ok());
+
+    // Odd-length hex is rejected; ReadyVerified without replacement is rejected.
+    let mut s = synthetic_snapshot(Stage::Captured);
+    s.sealed_evidence = "abc".into();
+    assert!(s.validate().is_err());
+    let mut s = synthetic_snapshot(Stage::ReadyVerified);
+    s.replacement = None;
+    assert!(s.validate().is_err());
 }
 
 #[test]
@@ -2941,35 +3149,43 @@ fn validate_transition_rejects_tampered_evidence_but_allows_progress() {
     tampered.target_exe = r"C:\elsewhere.exe".into();
     assert!(old.validate_transition(&tampered).is_err());
 
-    // Mutable progress may change as long as the new state is valid.
+    // Illegal stage regressions are refused.
+    let stopped = synthetic_snapshot(Stage::StoppedVerified);
+    assert!(stopped.validate_transition(&old).is_err());
+    let dispatched = synthetic_snapshot(Stage::StartDispatched);
+    assert!(dispatched.validate_transition(&old).is_err());
+
+    // Legal forward transitions succeed.
     let mut progressed = old.clone();
+    progressed.stage = Stage::StopIntent;
+    assert!(old.validate_transition(&progressed).is_ok());
     progressed.stage = Stage::StopDispatched;
     assert!(old.validate_transition(&progressed).is_ok());
 }
 
 #[test]
-fn begin_resets_progress_and_keeps_an_absent_engine_absent() {
+fn begin_preserves_durable_stage_and_clears_pause_complete() {
     let mut s = synthetic_snapshot(Stage::StoppedVerified);
     s.pause_complete = true;
-    s.launch_receipt = Some(Receipt {
+    s.begin(Intent::Restore);
+    assert_eq!(s.stage, Stage::StoppedVerified);
+    assert!(!s.pause_complete);
+
+    let mut dispatched = synthetic_snapshot(Stage::StartDispatched);
+    dispatched.launch_receipt = Some(Receipt {
         pid: 1,
         created_at: 2,
     });
-    s.replacement = Some(Replacement {
-        pid: 3,
-        created_at: 4,
-        path: r"C:\AI\engine\engine.exe".into(),
-    });
-    s.begin();
-    assert_eq!(s.stage, Stage::Captured);
-    assert!(!s.pause_complete);
-    assert!(s.launch_receipt.is_none());
-    assert!(s.replacement.is_none());
+    dispatched.begin(Intent::Pause);
+    assert_eq!(dispatched.stage, Stage::StartDispatched);
+    assert!(dispatched.launch_receipt.is_some());
 
     // An absent engine stays absent.
     let mut absent = synthetic_snapshot(Stage::Absent);
-    absent.begin();
+    absent.pause_complete = true;
+    absent.begin(Intent::Restore);
     assert_eq!(absent.stage, Stage::Absent);
+    assert!(!absent.pause_complete);
 }
 
 #[test]
@@ -3033,117 +3249,108 @@ fn capture_refuses_when_no_stop_method_is_configured() {
     assert!(adapter.os.observed.is_empty());
 }
 
-#[test]
-fn plan_pause_walks_the_stop_state_machine() {
+/// Capture a real DPAPI-sealed snapshot through the adapter using FakeOs.
+fn capture_fixture_snapshot(
+    profile: &CustomProfile,
+    os: &mut FakeOs,
+    binding: &Binding,
+) -> Entry<Snapshot> {
     let mut adapter = Adapter::new(
         FakeOs::new(),
-        custom_binding(),
-        unmonitored_profile(),
+        binding.clone(),
+        profile.clone(),
         Box::new(NoClaims),
     )
     .unwrap();
+    std::mem::swap(&mut adapter.os, os);
+    let entry = adapter.capture(binding, &[fixture_game()]).unwrap();
+    std::mem::swap(&mut adapter.os, os);
+    entry
+}
+
+#[test]
+fn plan_pause_walks_the_stop_state_machine() {
+    let profile = unmonitored_profile();
     let binding = custom_binding();
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(fixture_found(4242, 7, &profile.target_exe));
+    os.launch_result = Ok(fixture_launch());
+    let entry = capture_fixture_snapshot(&profile, &mut os, &binding);
+    let mut adapter = Adapter::new(os, binding.clone(), profile, Box::new(NoClaims)).unwrap();
 
     // Captured passes the unmonitored busy gate and checkpoints StopIntent.
-    let entry = Entry {
-        binding: binding.clone(),
-        payload: synthetic_snapshot(Stage::Captured),
-        restore_complete: false,
-    };
     let planned = adapter.plan(&entry, Intent::Pause).unwrap();
     assert_eq!(planned.checkpoint.stage, Stage::StopIntent);
 
-    // StopIntent re-dispatches the stop without advancing the checkpoint.
-    let entry = Entry {
-        binding: binding.clone(),
-        payload: synthetic_snapshot(Stage::StopIntent),
-        restore_complete: false,
-    };
-    let planned = adapter.plan(&entry, Intent::Pause).unwrap();
+    // StopIntent without local proof of non-dispatch stays StopIntent (reconciles instead of re-running).
+    let mut stop_intent = entry.clone();
+    stop_intent.payload.stage = Stage::StopIntent;
+    let planned = adapter.plan(&stop_intent, Intent::Pause).unwrap();
     assert_eq!(planned.checkpoint.stage, Stage::StopIntent);
 
     // StopDispatched and StoppedVerified verify the stop in place.
     for stage in [Stage::StopDispatched, Stage::StoppedVerified] {
-        let entry = Entry {
-            binding: binding.clone(),
-            payload: synthetic_snapshot(stage),
-            restore_complete: false,
-        };
-        let planned = adapter.plan(&entry, Intent::Pause).unwrap();
+        let mut e = entry.clone();
+        e.payload.stage = stage;
+        let planned = adapter.plan(&e, Intent::Pause).unwrap();
         assert_eq!(planned.checkpoint.stage, stage);
     }
 
     // Absent has nothing to stop.
-    let entry = Entry {
+    let absent_entry = Entry {
         binding: binding.clone(),
         payload: synthetic_snapshot(Stage::Absent),
         restore_complete: false,
     };
-    let planned = adapter.plan(&entry, Intent::Pause).unwrap();
+    let planned = adapter.plan(&absent_entry, Intent::Pause).unwrap();
     assert_eq!(planned.checkpoint.stage, Stage::Absent);
-
-    // A restore-stage engine cannot be paused without reconciling first.
-    for stage in [
-        Stage::StartIntent,
-        Stage::StartDispatched,
-        Stage::ReadyVerified,
-    ] {
-        let entry = Entry {
-            binding: binding.clone(),
-            payload: synthetic_snapshot(stage),
-            restore_complete: false,
-        };
-        assert!(adapter.plan(&entry, Intent::Pause).is_err());
-    }
 }
 
 #[test]
 fn plan_restore_walks_the_start_state_machine() {
-    let mut adapter = Adapter::new(
-        FakeOs::new(),
-        custom_binding(),
-        unmonitored_profile(),
-        Box::new(NoClaims),
-    )
-    .unwrap();
+    let profile = unmonitored_profile();
     let binding = custom_binding();
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(fixture_found(4242, 7, &profile.target_exe));
+    os.launch_result = Ok(fixture_launch());
+    let base = capture_fixture_snapshot(&profile, &mut os, &binding);
+    let mut adapter = Adapter::new(os, binding.clone(), profile, Box::new(NoClaims)).unwrap();
 
     // StoppedVerified checkpoints StartIntent and dispatches the launcher.
-    let entry = Entry {
-        binding: binding.clone(),
-        payload: synthetic_snapshot(Stage::StoppedVerified),
-        restore_complete: false,
-    };
-    let planned = adapter.plan(&entry, Intent::Restore).unwrap();
+    let mut stopped = base.clone();
+    stopped.payload.stage = Stage::StoppedVerified;
+    let planned = adapter.plan(&stopped, Intent::Restore).unwrap();
     assert_eq!(planned.checkpoint.stage, Stage::StartIntent);
 
-    // A mid-pause engine is reconciled to StartIntent.
-    for stage in [Stage::Captured, Stage::StopIntent, Stage::StopDispatched] {
-        let entry = Entry {
-            binding: binding.clone(),
-            payload: synthetic_snapshot(stage),
-            restore_complete: false,
-        };
-        let planned = adapter.plan(&entry, Intent::Restore).unwrap();
-        assert_eq!(planned.checkpoint.stage, Stage::StartIntent);
-    }
-
-    // StartIntent dispatches, StartDispatched verifies readiness and
-    // ReadyVerified verifies the restore; none advance the checkpoint stage.
-    for (stage, expected) in [
-        (Stage::StartIntent, Stage::StartIntent),
-        (Stage::StartDispatched, Stage::StartDispatched),
-        (Stage::ReadyVerified, Stage::ReadyVerified),
-        (Stage::Absent, Stage::Absent),
+    // Captured (never stopped), StopIntent, StopDispatched, StartIntent, StartDispatched,
+    // ReadyVerified, and Absent keep their checkpoint stage for safe reconciliation.
+    for stage in [
+        Stage::Captured,
+        Stage::StopIntent,
+        Stage::StopDispatched,
+        Stage::StartIntent,
+        Stage::StartDispatched,
+        Stage::ReadyVerified,
     ] {
-        let entry = Entry {
-            binding: binding.clone(),
-            payload: synthetic_snapshot(stage),
-            restore_complete: false,
-        };
-        let planned = adapter.plan(&entry, Intent::Restore).unwrap();
-        assert_eq!(planned.checkpoint.stage, expected);
+        let mut e = base.clone();
+        e.payload.stage = stage;
+        if stage == Stage::ReadyVerified {
+            e.payload.replacement = Some(Replacement {
+                pid: 4242,
+                created_at: 7,
+                path: r"C:\AI\engine\engine.exe".into(),
+            });
+        }
+        let planned = adapter.plan(&e, Intent::Restore).unwrap();
+        assert_eq!(planned.checkpoint.stage, stage);
     }
+    let absent_entry = Entry {
+        binding: binding.clone(),
+        payload: synthetic_snapshot(Stage::Absent),
+        restore_complete: false,
+    };
+    let planned = adapter.plan(&absent_entry, Intent::Restore).unwrap();
+    assert_eq!(planned.checkpoint.stage, Stage::Absent);
 }
 
 #[test]
@@ -3167,12 +3374,18 @@ fn plan_reconcile_is_refused_for_a_custom_engine() {
 fn busy_gate_defers_an_unmonitored_engine_without_permission() {
     let mut profile = unmonitored_profile();
     profile.allow_unmonitored_interrupt = false;
-    let mut adapter =
-        Adapter::new(FakeOs::new(), custom_binding(), profile, Box::new(NoClaims)).unwrap();
-    // Pause from Captured hits the busy gate, which defers without permission.
+    let binding = custom_binding();
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(fixture_found(4242, 7, &profile.target_exe));
+    os.launch_result = Ok(fixture_launch());
+    let mut snapshot = synthetic_snapshot(Stage::Captured);
+    snapshot.sealed_profile = seal_value(&profile).unwrap();
+    snapshot.sealed_launch = seal(&fixture_launch()).unwrap();
+    let mut adapter = Adapter::new(os, binding.clone(), profile, Box::new(NoClaims)).unwrap();
+    // Pause from Captured hits the busy gate, which refuses without permission.
     let entry = Entry {
-        binding: custom_binding(),
-        payload: synthetic_snapshot(Stage::Captured),
+        binding,
+        payload: snapshot,
         restore_complete: false,
     };
     assert!(adapter.plan(&entry, Intent::Pause).is_err());
@@ -3232,21 +3445,11 @@ fn note_flags_process_only_readiness_when_no_probe_is_configured() {
 fn pause_stops_the_exact_instance_then_verifies_it_gone() {
     let profile = unmonitored_profile();
     let binding = custom_binding();
-    let target = profile.target_exe.clone();
     let mut os = FakeOs::new();
-    // The captured instance is running at capture time.
-    os.observation = Observation::One(fixture_found(4242, 7, &target));
+    os.observation = Observation::One(fixture_found(4242, 7, &profile.target_exe));
+    os.launch_result = Ok(fixture_launch());
+    let entry = capture_fixture_snapshot(&profile, &mut os, &binding);
     let mut adapter = Adapter::new(os, binding.clone(), profile, Box::new(NoClaims)).unwrap();
-
-    // Capture-time evidence: a real sealed launch, structural hex stand-ins.
-    let mut snapshot = synthetic_snapshot(Stage::Captured);
-    snapshot.target_exe = target;
-    snapshot.sealed_launch = seal(&fixture_launch()).unwrap();
-    let entry = Entry {
-        binding: binding.clone(),
-        payload: snapshot,
-        restore_complete: false,
-    };
 
     // Pause dispatches a stop against the exact captured instance.
     let planned = adapter.plan(&entry, Intent::Pause).unwrap();
@@ -3257,7 +3460,9 @@ fn pause_stops_the_exact_instance_then_verifies_it_gone() {
     assert_eq!(adapter.os.terminated.len(), 1);
     assert_eq!(adapter.os.terminated[0].0, 4242);
 
-    // Verifying the stop confirms the instance is gone and completes the pause.
+    // Instance exits; verifying the stop confirms absence and completes pause.
+    adapter.os.observation = Observation::Absent;
+    adapter.os.alive_result = Ok(false);
     let verify = Entry {
         binding: binding.clone(),
         payload: outcome.payload,
@@ -3270,4 +3475,1603 @@ fn pause_stops_the_exact_instance_then_verifies_it_gone() {
     assert!(outcome.payload.pause_complete);
     assert!(!outcome.restore_complete);
     assert!(adapter.complete(&outcome.payload, Intent::Pause));
+}
+
+#[test]
+fn coordinator_absent_engine_pauses_and_restores_without_launching() {
+    let profile = unmonitored_profile();
+    let binding = custom_binding();
+    let os = FakeOs::new(); // Absent
+    let adapter = Adapter::new(os, binding.clone(), profile, Box::new(NoClaims)).unwrap();
+    let mut coord = Coordinator::new(
+        adapter,
+        MemoryStore::default(),
+        vec![binding],
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let games = [fixture_game()];
+    assert_eq!(
+        coord
+            .advance(Intent::Pause, &games, Duration::ZERO, &mut || false)
+            .unwrap(),
+        Step::Captured
+    );
+    assert_eq!(
+        coord
+            .advance(Intent::Pause, &games, Duration::from_secs(1), &mut || false)
+            .unwrap(),
+        Step::Advanced
+    );
+    assert!(coord.pause_complete());
+    assert!(coord.runtime.os.terminated.is_empty());
+    assert!(coord.runtime.os.launched.is_empty());
+
+    // Even if user externally starts the engine later, restore does not touch it and notes it.
+    let target = coord.runtime.profile().target_exe.clone();
+    coord.runtime.os.observation = Observation::One(fixture_found(9001, 55, &target));
+    assert_eq!(
+        coord
+            .advance(Intent::Restore, &games, Duration::from_secs(2), &mut || {
+                false
+            })
+            .unwrap(),
+        Step::Advanced
+    );
+    assert_eq!(
+        coord
+            .advance(Intent::Restore, &games, Duration::from_secs(3), &mut || {
+                false
+            })
+            .unwrap(),
+        Step::Completed
+    );
+    assert!(coord.runtime.os.launched.is_empty());
+    assert!(coord.runtime.os.terminated.is_empty());
+    assert!(coord.journal().is_none());
+    assert!(
+        coord.reports(Duration::from_secs(3))[0]
+            .note
+            .contains("externally started")
+    );
+}
+
+#[test]
+fn coordinator_endpointless_profile_pauses_and_restores_cleanly() {
+    let mut profile = profile_with(StopMethod::Terminate);
+    profile.endpoint = None;
+    profile.busy = None;
+    profile.ready = None;
+    let binding = custom_binding();
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(fixture_found(4242, 7, &profile.target_exe));
+    os.launch_result = Ok(fixture_launch());
+    let adapter = Adapter::new(os, binding.clone(), profile.clone(), Box::new(NoClaims)).unwrap();
+    let mut coord = Coordinator::new(
+        adapter,
+        MemoryStore::default(),
+        vec![binding],
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let games = [fixture_game()];
+
+    assert_eq!(
+        coord
+            .advance(Intent::Pause, &games, Duration::ZERO, &mut || false)
+            .unwrap(),
+        Step::Captured
+    );
+    assert_eq!(
+        coord
+            .advance(Intent::Pause, &games, Duration::from_secs(1), &mut || false)
+            .unwrap(),
+        Step::Advanced
+    );
+    assert_eq!(coord.runtime.os.terminated.len(), 1);
+    coord.runtime.os.observation = Observation::Absent;
+    assert_eq!(
+        coord
+            .advance(Intent::Pause, &games, Duration::from_secs(2), &mut || false)
+            .unwrap(),
+        Step::Advanced
+    );
+    assert!(coord.pause_complete());
+
+    // Restore starts launcher once and completes with process-only readiness.
+    assert_eq!(
+        coord
+            .advance(Intent::Restore, &games, Duration::from_secs(3), &mut || {
+                false
+            })
+            .unwrap(),
+        Step::Advanced
+    );
+    assert_eq!(coord.runtime.os.launched.len(), 1);
+    coord.runtime.os.observation = Observation::One(fixture_found(5000, 99, &profile.target_exe));
+    assert_eq!(
+        coord
+            .advance(Intent::Restore, &games, Duration::from_secs(4), &mut || {
+                false
+            })
+            .unwrap(),
+        Step::Advanced
+    );
+    assert_eq!(
+        coord
+            .advance(Intent::Restore, &games, Duration::from_secs(5), &mut || {
+                false
+            })
+            .unwrap(),
+        Step::Completed
+    );
+    assert!(coord.journal().is_none());
+    assert!(
+        coord.reports(Duration::from_secs(5))[0]
+            .note
+            .contains("process-verified")
+    );
+}
+
+#[test]
+fn coordinator_failed_journal_save_prevents_dispatch() {
+    let profile = unmonitored_profile();
+    let binding = custom_binding();
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(fixture_found(4242, 7, &profile.target_exe));
+    os.launch_result = Ok(fixture_launch());
+    let adapter = Adapter::new(os, binding.clone(), profile, Box::new(NoClaims)).unwrap();
+    let store = MemoryStore {
+        fail_next: true,
+        ..Default::default()
+    };
+    let mut coord =
+        Coordinator::new(adapter, store, vec![binding], None, Duration::from_secs(5)).unwrap();
+    let games = [fixture_game()];
+    // Subcase A: capture fails to persist -> nothing mutated.
+    assert!(
+        coord
+            .advance(Intent::Pause, &games, Duration::ZERO, &mut || false)
+            .is_err()
+    );
+    assert!(coord.runtime.os.terminated.is_empty());
+    assert!(coord.persistence_pending());
+
+    // Subcase B: fresh coordinator where capture succeeds, then StopIntent save fails -> no stop.
+    let profile = unmonitored_profile();
+    let binding = custom_binding();
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(fixture_found(4242, 7, &profile.target_exe));
+    os.launch_result = Ok(fixture_launch());
+    let adapter = Adapter::new(os, binding.clone(), profile, Box::new(NoClaims)).unwrap();
+    let mut coord = Coordinator::new(
+        adapter,
+        MemoryStore::default(),
+        vec![binding],
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(
+        coord
+            .advance(Intent::Pause, &games, Duration::ZERO, &mut || false)
+            .unwrap(),
+        Step::Captured
+    );
+    coord.store.fail_next = true;
+    assert!(
+        coord
+            .advance(Intent::Pause, &games, Duration::from_secs(1), &mut || false)
+            .is_err()
+    );
+    assert!(
+        coord.runtime.os.terminated.is_empty(),
+        "failed StopIntent persistence must prevent stop dispatch"
+    );
+}
+
+#[test]
+fn coordinator_refuse_claims_blocks_capture_before_observation() {
+    let profile = unmonitored_profile();
+    let binding = custom_binding();
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(fixture_found(4242, 7, &profile.target_exe));
+    let mut adapter = Adapter::new(os, binding.clone(), profile, Box::new(RefuseClaims)).unwrap();
+    assert!(adapter.capture(&binding, &[fixture_game()]).is_err());
+    assert!(adapter.os.observed.is_empty());
+}
+
+#[test]
+fn capture_refuses_conflicting_listener_even_when_target_is_absent() {
+    let profile = unmonitored_profile();
+    let binding = custom_binding();
+    let mut os = FakeOs::new();
+    os.observation = Observation::Absent;
+    os.listener_result = Ok(vec![9999]);
+    let mut adapter = Adapter::new(os, binding.clone(), profile, Box::new(NoClaims)).unwrap();
+    assert!(adapter.capture(&binding, &[fixture_game()]).is_err());
+}
+
+#[test]
+fn coordinator_busy_drain_defers_then_escalates_without_stopping() {
+    let recorder = Recorder::start(vec![
+        Scripted::json(200, json!({"running": 2})),
+        Scripted::json(200, json!({"running": 1})),
+    ]);
+    let mut profile = probe_profile(
+        &recorder.endpoint,
+        Some(busy_all_zero("/v1/requests", vec![vec!["running"]])),
+        None,
+    );
+    profile.stop = Some(StopMethod::Terminate);
+    profile.accept_launcher_model_state = true;
+    let binding = custom_binding();
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(fixture_found(4242, 7, &profile.target_exe));
+    os.launch_result = Ok(fixture_launch());
+    os.listener_result = Ok(vec![4242]);
+    let clock = FakeClock::default();
+    let adapter = Adapter::with_clock(
+        os,
+        clock.clone(),
+        binding.clone(),
+        profile,
+        Box::new(NoClaims),
+    )
+    .unwrap();
+    let mut coord = Coordinator::new(
+        adapter,
+        MemoryStore::default(),
+        vec![binding.clone()],
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let games = [fixture_game()];
+    assert_eq!(
+        coord
+            .advance(Intent::Pause, &games, Duration::ZERO, &mut || false)
+            .unwrap(),
+        Step::Captured
+    );
+    // First busy probe defers (State::Deferred, not failed, nothing stopped).
+    assert_eq!(
+        coord
+            .advance(Intent::Pause, &games, Duration::from_secs(1), &mut || false)
+            .unwrap(),
+        Step::Advanced
+    );
+    assert_eq!(coord.statuses()[&binding.id].state, State::Deferred);
+    assert!(coord.runtime.os.terminated.is_empty());
+
+    // Advance past the 60s drain budget: escalates to ManualRetryRequired, still nothing stopped.
+    clock.advance(Duration::from_secs(61));
+    assert_eq!(
+        coord
+            .advance(Intent::Pause, &games, Duration::from_secs(10), &mut || {
+                false
+            })
+            .unwrap(),
+        Step::Advanced
+    );
+    assert_eq!(coord.statuses()[&binding.id].state, State::Failed);
+    assert!(coord.statuses()[&binding.id].manual_retry);
+    assert!(coord.runtime.os.terminated.is_empty());
+    recorder.join();
+}
+
+#[test]
+fn coordinator_unknown_busy_probe_never_falls_back_to_unmonitored() {
+    let recorder = Recorder::start(vec![
+        Scripted::new(500, b"err".to_vec()),
+        Scripted::new(500, b"err".to_vec()),
+    ]);
+    let mut profile = probe_profile(
+        &recorder.endpoint,
+        Some(busy_all_zero("/v1/requests", vec![vec!["running"]])),
+        None,
+    );
+    profile.allow_unmonitored_interrupt = true; // must NOT override a failing configured probe
+    profile.stop = Some(StopMethod::Terminate);
+    profile.accept_launcher_model_state = true;
+    let binding = custom_binding();
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(fixture_found(4242, 7, &profile.target_exe));
+    os.launch_result = Ok(fixture_launch());
+    os.listener_result = Ok(vec![4242]);
+    let clock = FakeClock::default();
+    let adapter = Adapter::with_clock(
+        os,
+        clock.clone(),
+        binding.clone(),
+        profile,
+        Box::new(NoClaims),
+    )
+    .unwrap();
+    let mut coord = Coordinator::new(
+        adapter,
+        MemoryStore::default(),
+        vec![binding.clone()],
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let games = [fixture_game()];
+    coord
+        .advance(Intent::Pause, &games, Duration::ZERO, &mut || false)
+        .unwrap();
+    coord
+        .advance(Intent::Pause, &games, Duration::from_secs(1), &mut || false)
+        .unwrap();
+    assert_eq!(coord.statuses()[&binding.id].state, State::Deferred);
+    assert!(coord.runtime.os.terminated.is_empty());
+
+    clock.advance(Duration::from_secs(61));
+    coord
+        .advance(Intent::Pause, &games, Duration::from_secs(10), &mut || {
+            false
+        })
+        .unwrap();
+    assert_eq!(coord.statuses()[&binding.id].state, State::Failed);
+    assert!(coord.statuses()[&binding.id].manual_retry);
+    assert!(coord.runtime.os.terminated.is_empty());
+    recorder.join();
+}
+
+#[test]
+fn coordinator_stop_command_failure_and_timeout_retain_recovery_without_terminating() {
+    let mut profile = unmonitored_profile();
+    profile.stop = Some(StopMethod::Command {
+        path: r"C:\AI\engine\stop.bat".into(),
+        working_dir: None,
+    });
+    profile.stop_timeout_secs = 5;
+    let binding = custom_binding();
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(fixture_found(4242, 7, &profile.target_exe));
+    os.launch_result = Ok(fixture_launch());
+    os.helper_result = Ok(HelperState::Exited(0));
+    let clock = FakeClock::default();
+    let adapter = Adapter::with_clock(
+        os,
+        clock.clone(),
+        binding.clone(),
+        profile,
+        Box::new(NoClaims),
+    )
+    .unwrap();
+    let mut coord = Coordinator::new(
+        adapter,
+        MemoryStore::default(),
+        vec![binding.clone()],
+        None,
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let games = [fixture_game()];
+    coord
+        .advance(Intent::Pause, &games, Duration::ZERO, &mut || false)
+        .unwrap();
+    // Dispatch stop command.
+    coord
+        .advance(Intent::Pause, &games, Duration::from_secs(1), &mut || false)
+        .unwrap();
+    assert_eq!(coord.runtime.os.started.len(), 1);
+    assert!(coord.runtime.os.terminated.is_empty());
+
+    // Stop command exited 0 while engine is still shutting down -> defers within stop_timeout_secs.
+    coord
+        .advance(Intent::Pause, &games, Duration::from_secs(2), &mut || false)
+        .unwrap();
+    assert_eq!(coord.statuses()[&binding.id].state, State::Deferred);
+    assert!(coord.runtime.os.terminated.is_empty());
+
+    // Past stop_timeout_secs with engine still running -> ManualRetryRequired, never terminates.
+    clock.advance(Duration::from_secs(6));
+    coord
+        .advance(Intent::Pause, &games, Duration::from_secs(5), &mut || false)
+        .unwrap();
+    assert_eq!(coord.statuses()[&binding.id].state, State::Failed);
+    assert!(coord.statuses()[&binding.id].manual_retry);
+    assert!(coord.runtime.os.terminated.is_empty());
+    assert!(coord.journal().is_some());
+}
+
+#[test]
+fn coordinator_crash_matrix_captured_never_stopped_leaves_running_and_refuses_absent_launch() {
+    let profile = unmonitored_profile();
+    let binding = custom_binding();
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(fixture_found(4242, 7, &profile.target_exe));
+    os.launch_result = Ok(fixture_launch());
+    let entry = capture_fixture_snapshot(&profile, &mut os, &binding);
+    let journal = Journal {
+        schema: 3,
+        session: crate::recovery::Session {
+            games: vec![fixture_game()],
+            intent: Intent::Pause,
+        },
+        providers: vec![entry],
+    };
+
+    // Subcase A: Original still running when restoring from Captured -> completes without launching.
+    let adapter = Adapter::new(os, binding.clone(), profile.clone(), Box::new(NoClaims)).unwrap();
+    let mut coord = Coordinator::new(
+        adapter,
+        MemoryStore::default(),
+        vec![binding.clone()],
+        Some(journal.clone()),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    coord
+        .advance(
+            Intent::Restore,
+            &[fixture_game()],
+            Duration::ZERO,
+            &mut || false,
+        )
+        .unwrap();
+    assert_eq!(
+        coord
+            .advance(
+                Intent::Restore,
+                &[fixture_game()],
+                Duration::from_secs(1),
+                &mut || false
+            )
+            .unwrap(),
+        Step::Completed
+    );
+    assert!(coord.runtime.os.launched.is_empty());
+
+    // Subcase B: Engine vanished before GamePause ever stopped it -> refuses to launch blindly.
+    let mut absent_os = FakeOs::new();
+    absent_os.observation = Observation::Absent;
+    let adapter = Adapter::new(absent_os, binding.clone(), profile, Box::new(NoClaims)).unwrap();
+    let mut coord = Coordinator::new(
+        adapter,
+        MemoryStore::default(),
+        vec![binding.clone()],
+        Some(journal),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    coord
+        .advance(
+            Intent::Restore,
+            &[fixture_game()],
+            Duration::ZERO,
+            &mut || false,
+        )
+        .unwrap();
+    assert_eq!(coord.statuses()[&binding.id].state, State::Failed);
+    assert!(coord.statuses()[&binding.id].manual_retry);
+    assert!(coord.runtime.os.launched.is_empty());
+}
+
+#[test]
+fn coordinator_crash_matrix_stop_intent_reconciles_gone_and_requires_manual_if_alive() {
+    let mut profile = unmonitored_profile();
+    profile.stop = Some(StopMethod::Command {
+        path: r"C:\AI\engine\stop.bat".into(),
+        working_dir: None,
+    });
+    let binding = custom_binding();
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(fixture_found(4242, 7, &profile.target_exe));
+    os.launch_result = Ok(fixture_launch());
+    let mut entry = capture_fixture_snapshot(&profile, &mut os, &binding);
+    entry.payload.stage = Stage::StopIntent;
+    let journal = Journal {
+        schema: 3,
+        session: crate::recovery::Session {
+            games: vec![fixture_game()],
+            intent: Intent::Pause,
+        },
+        providers: vec![entry],
+    };
+
+    // Subcase A: Still alive after restart at StopIntent -> does NOT automatically re-run command.
+    let adapter = Adapter::new(os, binding.clone(), profile.clone(), Box::new(NoClaims)).unwrap();
+    let mut coord = Coordinator::new(
+        adapter,
+        MemoryStore::default(),
+        vec![binding.clone()],
+        Some(journal.clone()),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    coord
+        .advance(
+            Intent::Pause,
+            &[fixture_game()],
+            Duration::ZERO,
+            &mut || false,
+        )
+        .unwrap();
+    assert_eq!(coord.statuses()[&binding.id].state, State::Failed);
+    assert!(coord.statuses()[&binding.id].manual_retry);
+    assert!(coord.runtime.os.started.is_empty());
+
+    // Subcase B: Exact original gone on restart -> reconciles to StoppedVerified.
+    let mut gone_os = FakeOs::new();
+    gone_os.observation = Observation::Absent;
+    let adapter = Adapter::new(gone_os, binding.clone(), profile, Box::new(NoClaims)).unwrap();
+    let mut coord = Coordinator::new(
+        adapter,
+        MemoryStore::default(),
+        vec![binding],
+        Some(journal),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    coord
+        .advance(
+            Intent::Pause,
+            &[fixture_game()],
+            Duration::ZERO,
+            &mut || false,
+        )
+        .unwrap();
+    assert!(coord.pause_complete());
+    assert!(coord.runtime.os.started.is_empty());
+}
+
+#[test]
+fn coordinator_crash_matrix_start_intent_lost_receipt_blocks_duplicate_launch() {
+    let profile = unmonitored_profile();
+    let binding = custom_binding();
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(fixture_found(4242, 7, &profile.target_exe));
+    os.launch_result = Ok(fixture_launch());
+    let mut entry = capture_fixture_snapshot(&profile, &mut os, &binding);
+    entry.payload.stage = Stage::StartIntent;
+    let journal = Journal {
+        schema: 3,
+        session: crate::recovery::Session {
+            games: vec![fixture_game()],
+            intent: Intent::Restore,
+        },
+        providers: vec![entry],
+    };
+
+    // Subcase A: Absent on restart with lost receipt -> ManualRetryRequired, no duplicate launch.
+    let mut absent_os = FakeOs::new();
+    absent_os.observation = Observation::Absent;
+    let adapter = Adapter::new(
+        absent_os,
+        binding.clone(),
+        profile.clone(),
+        Box::new(NoClaims),
+    )
+    .unwrap();
+    let mut coord = Coordinator::new(
+        adapter,
+        MemoryStore::default(),
+        vec![binding.clone()],
+        Some(journal.clone()),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    coord
+        .advance(
+            Intent::Restore,
+            &[fixture_game()],
+            Duration::ZERO,
+            &mut || false,
+        )
+        .unwrap();
+    assert_eq!(coord.statuses()[&binding.id].state, State::Failed);
+    assert!(coord.statuses()[&binding.id].manual_retry);
+    assert!(coord.runtime.os.launched.is_empty());
+
+    // Subcase B: Matching replacement is already running -> reconciles without launching again.
+    let mut running_os = FakeOs::new();
+    running_os.observation = Observation::One(fixture_found(7777, 88, &profile.target_exe));
+    running_os.launch_result = Ok(fixture_launch());
+    let adapter = Adapter::new(running_os, binding.clone(), profile, Box::new(NoClaims)).unwrap();
+    let mut coord = Coordinator::new(
+        adapter,
+        MemoryStore::default(),
+        vec![binding],
+        Some(journal),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    coord
+        .advance(
+            Intent::Restore,
+            &[fixture_game()],
+            Duration::ZERO,
+            &mut || false,
+        )
+        .unwrap();
+    coord
+        .advance(
+            Intent::Restore,
+            &[fixture_game()],
+            Duration::from_secs(1),
+            &mut || false,
+        )
+        .unwrap();
+    assert_eq!(
+        coord
+            .advance(
+                Intent::Restore,
+                &[fixture_game()],
+                Duration::from_secs(2),
+                &mut || false
+            )
+            .unwrap(),
+        Step::Completed
+    );
+    assert!(coord.runtime.os.launched.is_empty());
+}
+
+#[test]
+fn coordinator_crash_matrix_start_dispatched_never_duplicates_on_timeout() {
+    let mut profile = unmonitored_profile();
+    profile.startup_timeout_secs = 10;
+    let binding = custom_binding();
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(fixture_found(4242, 7, &profile.target_exe));
+    os.launch_result = Ok(fixture_launch());
+    let mut entry = capture_fixture_snapshot(&profile, &mut os, &binding);
+    entry.payload.stage = Stage::StartDispatched;
+    entry.payload.launch_receipt = Some(Receipt {
+        pid: 4343,
+        created_at: 2,
+    });
+    let journal = Journal {
+        schema: 3,
+        session: crate::recovery::Session {
+            games: vec![fixture_game()],
+            intent: Intent::Restore,
+        },
+        providers: vec![entry],
+    };
+
+    let mut absent_os = FakeOs::new();
+    absent_os.observation = Observation::Absent;
+    let clock = FakeClock::default();
+    let adapter = Adapter::with_clock(
+        absent_os,
+        clock.clone(),
+        binding.clone(),
+        profile,
+        Box::new(NoClaims),
+    )
+    .unwrap();
+    let mut coord = Coordinator::new(
+        adapter,
+        MemoryStore::default(),
+        vec![binding.clone()],
+        Some(journal),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    // Waiting within startup timeout defers without relaunching.
+    coord
+        .advance(
+            Intent::Restore,
+            &[fixture_game()],
+            Duration::ZERO,
+            &mut || false,
+        )
+        .unwrap();
+    assert_eq!(coord.statuses()[&binding.id].state, State::Deferred);
+    assert!(coord.runtime.os.launched.is_empty());
+
+    // After startup timeout, escalates to ManualRetryRequired and STILL does not relaunch.
+    clock.advance(Duration::from_secs(11));
+    coord
+        .advance(
+            Intent::Restore,
+            &[fixture_game()],
+            Duration::from_secs(3),
+            &mut || false,
+        )
+        .unwrap();
+    assert_eq!(coord.statuses()[&binding.id].state, State::Failed);
+    assert!(coord.statuses()[&binding.id].manual_retry);
+    assert!(coord.runtime.os.launched.is_empty());
+    assert!(coord.journal().is_some());
+}
+
+#[test]
+fn coordinator_crash_matrix_ready_verified_revalidates_readiness_without_relaunch() {
+    let recorder = Recorder::start(vec![
+        Scripted::new(503, b"loading".to_vec()),
+        Scripted::new(200, b"ok".to_vec()),
+    ]);
+    let mut profile = probe_profile(
+        &recorder.endpoint,
+        None,
+        Some(ReadyProbe::HttpStatus {
+            path: "/health".into(),
+        }),
+    );
+    profile.stop = Some(StopMethod::Terminate);
+    profile.allow_unmonitored_interrupt = true;
+    profile.accept_launcher_model_state = true;
+    let binding = custom_binding();
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(fixture_found(4242, 7, &profile.target_exe));
+    os.launch_result = Ok(fixture_launch());
+    os.listener_result = Ok(vec![4242]);
+    let mut entry = capture_fixture_snapshot(&profile, &mut os, &binding);
+    entry.payload.stage = Stage::ReadyVerified;
+    entry.payload.replacement = Some(Replacement {
+        pid: 4242,
+        created_at: 7,
+        path: profile.target_exe.clone(),
+    });
+    let journal = Journal {
+        schema: 3,
+        session: crate::recovery::Session {
+            games: vec![fixture_game()],
+            intent: Intent::Restore,
+        },
+        providers: vec![entry],
+    };
+
+    // First revalidation sees 503 NotReady -> holds recovery, no duplicate launch.
+    let adapter = Adapter::new(os, binding.clone(), profile.clone(), Box::new(NoClaims)).unwrap();
+    let mut coord = Coordinator::new(
+        adapter,
+        MemoryStore::default(),
+        vec![binding.clone()],
+        Some(journal.clone()),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    coord
+        .advance(
+            Intent::Restore,
+            &[fixture_game()],
+            Duration::ZERO,
+            &mut || false,
+        )
+        .unwrap();
+    assert_eq!(coord.statuses()[&binding.id].state, State::Failed);
+    assert!(coord.runtime.os.launched.is_empty());
+
+    // Second revalidation sees 200 Ready -> completes and clears journal without launching.
+    let mut ok_os = FakeOs::new();
+    ok_os.observation = Observation::One(fixture_found(4242, 7, &profile.target_exe));
+    ok_os.launch_result = Ok(fixture_launch());
+    ok_os.listener_result = Ok(vec![4242]);
+    let adapter = Adapter::new(ok_os, binding.clone(), profile, Box::new(NoClaims)).unwrap();
+    let mut coord = Coordinator::new(
+        adapter,
+        MemoryStore::default(),
+        vec![binding],
+        Some(journal),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    coord
+        .advance(
+            Intent::Restore,
+            &[fixture_game()],
+            Duration::ZERO,
+            &mut || false,
+        )
+        .unwrap();
+    assert_eq!(
+        coord
+            .advance(
+                Intent::Restore,
+                &[fixture_game()],
+                Duration::from_secs(1),
+                &mut || false
+            )
+            .unwrap(),
+        Step::Completed
+    );
+    assert!(coord.runtime.os.launched.is_empty());
+    recorder.join();
+}
+
+#[test]
+fn coordinator_refuses_changed_invocation_on_manual_restart() {
+    let profile = unmonitored_profile();
+    let binding = custom_binding();
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(fixture_found(4242, 7, &profile.target_exe));
+    os.launch_result = Ok(fixture_launch());
+    let mut entry = capture_fixture_snapshot(&profile, &mut os, &binding);
+    entry.payload.stage = Stage::StoppedVerified;
+    let journal = Journal {
+        schema: 3,
+        session: crate::recovery::Session {
+            games: vec![fixture_game()],
+            intent: Intent::Restore,
+        },
+        providers: vec![entry],
+    };
+
+    // User manually started the same exe with DIFFERENT arguments -> refused as ManualRetryRequired.
+    let mut changed_os = FakeOs::new();
+    changed_os.observation = Observation::One(fixture_found(8888, 99, &profile.target_exe));
+    changed_os.launch_result = Ok(Launch {
+        command_line: r#""C:\AI\engine\engine.exe" --different-model"#.into(),
+        directory: r"C:\AI\engine".into(),
+    });
+    let adapter = Adapter::new(changed_os, binding.clone(), profile, Box::new(NoClaims)).unwrap();
+    let mut coord = Coordinator::new(
+        adapter,
+        MemoryStore::default(),
+        vec![binding.clone()],
+        Some(journal),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    coord
+        .advance(
+            Intent::Restore,
+            &[fixture_game()],
+            Duration::ZERO,
+            &mut || false,
+        )
+        .unwrap();
+    assert_eq!(coord.statuses()[&binding.id].state, State::Failed);
+    assert!(coord.statuses()[&binding.id].manual_retry);
+    assert!(coord.runtime.os.launched.is_empty());
+}
+
+#[test]
+fn coordinator_changed_launcher_or_stop_script_refuses_dispatch() {
+    let mut profile = unmonitored_profile();
+    profile.stop = Some(StopMethod::Command {
+        path: r"C:\AI\engine\stop.bat".into(),
+        working_dir: None,
+    });
+    let binding = custom_binding();
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(fixture_found(4242, 7, &profile.target_exe));
+    os.launch_result = Ok(fixture_launch());
+    let entry = capture_fixture_snapshot(&profile, &mut os, &binding);
+
+    // Edit stop.bat after capture: DispatchStop refuses and runs nothing.
+    os.fingerprints.insert(
+        r"C:\AI\engine\stop.bat".into(),
+        FileFingerprint {
+            size: 999,
+            modified: 1_700_000_001,
+            content: Some("b".repeat(64)),
+            identity: (1, 100),
+        },
+    );
+    let journal = Journal {
+        schema: 3,
+        session: crate::recovery::Session {
+            games: vec![fixture_game()],
+            intent: Intent::Pause,
+        },
+        providers: vec![entry.clone()],
+    };
+    let adapter = Adapter::new(os, binding.clone(), profile.clone(), Box::new(NoClaims)).unwrap();
+    let mut coord = Coordinator::new(
+        adapter,
+        MemoryStore::default(),
+        vec![binding.clone()],
+        Some(journal),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    coord
+        .advance(
+            Intent::Pause,
+            &[fixture_game()],
+            Duration::ZERO,
+            &mut || false,
+        )
+        .unwrap();
+    assert_eq!(coord.statuses()[&binding.id].state, State::Failed);
+    assert!(coord.statuses()[&binding.id].manual_retry);
+    assert!(coord.runtime.os.started.is_empty());
+
+    // Edit start.bat after capture: DispatchLaunch refuses and launches nothing.
+    let mut restore_entry = entry;
+    restore_entry.payload.stage = Stage::StoppedVerified;
+    let mut os2 = FakeOs::new();
+    os2.observation = Observation::Absent;
+    os2.fingerprints.insert(
+        profile.launcher.path.clone(),
+        FileFingerprint {
+            size: 555,
+            modified: 1_700_000_002,
+            content: Some("c".repeat(64)),
+            identity: (1, 100),
+        },
+    );
+    let journal = Journal {
+        schema: 3,
+        session: crate::recovery::Session {
+            games: vec![fixture_game()],
+            intent: Intent::Restore,
+        },
+        providers: vec![restore_entry],
+    };
+    let adapter = Adapter::new(os2, binding.clone(), profile, Box::new(NoClaims)).unwrap();
+    let mut coord = Coordinator::new(
+        adapter,
+        MemoryStore::default(),
+        vec![binding.clone()],
+        Some(journal),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    coord
+        .advance(
+            Intent::Restore,
+            &[fixture_game()],
+            Duration::ZERO,
+            &mut || false,
+        )
+        .unwrap();
+    assert_eq!(coord.statuses()[&binding.id].state, State::Failed);
+    assert!(coord.statuses()[&binding.id].manual_retry);
+    assert!(coord.runtime.os.launched.is_empty());
+}
+
+#[test]
+fn coordinator_direction_change_mid_startup_reconciles_then_repauses() {
+    let profile = unmonitored_profile();
+    let binding = custom_binding();
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(fixture_found(4242, 7, &profile.target_exe));
+    os.launch_result = Ok(fixture_launch());
+    let mut entry = capture_fixture_snapshot(&profile, &mut os, &binding);
+    entry.payload.stage = Stage::StartDispatched;
+    entry.payload.launch_receipt = Some(Receipt {
+        pid: 4343,
+        created_at: 2,
+    });
+    let journal = Journal {
+        schema: 3,
+        session: crate::recovery::Session {
+            games: vec![fixture_game()],
+            intent: Intent::Restore,
+        },
+        providers: vec![entry],
+    };
+
+    // New game arrives while replacement (pid 6000) is finishing startup.
+    let mut repause_os = FakeOs::new();
+    repause_os.observation = Observation::One(fixture_found(6000, 12, &profile.target_exe));
+    repause_os.launch_result = Ok(fixture_launch());
+    let adapter = Adapter::new(repause_os, binding.clone(), profile, Box::new(NoClaims)).unwrap();
+    let mut coord = Coordinator::new(
+        adapter,
+        MemoryStore::default(),
+        vec![binding],
+        Some(journal),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    // Step 1: reconciles direction change (begin) and completes StartDispatched -> ReadyVerified.
+    coord
+        .advance(
+            Intent::Pause,
+            &[fixture_game()],
+            Duration::ZERO,
+            &mut || false,
+        )
+        .unwrap();
+    // Step 2: pauses the verified replacement (pid 6000, not old pid 4242!).
+    coord
+        .advance(
+            Intent::Pause,
+            &[fixture_game()],
+            Duration::from_secs(1),
+            &mut || false,
+        )
+        .unwrap();
+    assert_eq!(coord.runtime.os.terminated.len(), 1);
+    assert_eq!(coord.runtime.os.terminated[0].0, 6000);
+    // Step 3: verifies replacement gone and completes pause; original_pid stays immutable!
+    coord.runtime.os.observation = Observation::Absent;
+    coord
+        .advance(
+            Intent::Pause,
+            &[fixture_game()],
+            Duration::from_secs(2),
+            &mut || false,
+        )
+        .unwrap();
+    assert!(coord.pause_complete());
+    assert_eq!(
+        coord.journal().unwrap().providers[0].payload.original_pid,
+        4242
+    );
+}
+
+#[test]
+fn check_profile_is_read_only_and_classifies_absent_conflict_probes_and_unmonitored() {
+    use super::check_profile;
+
+    // 1. Absent engine: skips HTTP probes and reports "Not running; start it normally to test."
+    let profile = unmonitored_profile();
+    let mut os = FakeOs::new();
+    let report = check_profile(&mut os, "basalt-1", 3, &profile);
+    assert!(report.ok);
+    assert_eq!(report.target_state, "absent");
+    assert_eq!(report.busy_state, "skipped");
+    assert!(
+        report
+            .summary
+            .contains("Not running; start it normally to test.")
+    );
+    assert!(os.terminated.is_empty() && os.started.is_empty() && os.launched.is_empty());
+
+    // 2. Running without busy probe: explicitly states idle status unavailable.
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(fixture_found(4242, 7, &profile.target_exe));
+    os.listener_result = Ok(vec![4242]);
+    let report = check_profile(&mut os, "basalt-1", 3, &profile);
+    assert!(report.ok);
+    assert_eq!(report.target_state, "running");
+    assert_eq!(report.busy_state, "unmonitored");
+    assert_eq!(report.ready_state, "process_only");
+    assert!(report.summary.contains("Idle status unavailable"));
+    assert!(os.terminated.is_empty() && os.started.is_empty() && os.launched.is_empty());
+
+    // 3. Listener conflict: reports conflict and fails check.
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(fixture_found(4242, 7, &profile.target_exe));
+    os.listener_result = Ok(vec![9999]);
+    let report = check_profile(&mut os, "basalt-1", 3, &profile);
+    assert!(!report.ok);
+    assert_eq!(report.listener_state, "conflict");
+    assert_eq!(report.error_category.as_deref(), Some("listener_conflict"));
+}
+
+#[test]
+fn diagnostic_summary_dto_excludes_paths_tokens_bodies_pids_and_ports() {
+    use super::check_profile;
+
+    let sealed = seal_value(&"SENTINEL-BEARER-SECRET").unwrap();
+    let recorder = Recorder::start(vec![
+        Scripted::new(401, b"SENTINEL-BODY-PROMPT-SECRET".to_vec()),
+        Scripted::new(200, b"ok".to_vec()),
+    ]);
+    let mut profile = probe_profile(
+        &recorder.endpoint,
+        Some(busy_all_zero("/v1/requests", vec![vec!["running"]])),
+        Some(ReadyProbe::HttpStatus {
+            path: "/health".into(),
+        }),
+    );
+    profile.name = "SENTINEL-ENGINE-NAME".into();
+    profile.target_exe = r"C:\Users\SENTINEL-USER\AI\basalt.exe".into();
+    profile.launcher.path = r"C:\Users\SENTINEL-USER\AI\start-secret.bat".into();
+    profile.stop = Some(StopMethod::Terminate);
+    profile.endpoint.as_mut().unwrap().sealed_bearer = Some(sealed);
+
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(fixture_found(77331, 7, &profile.target_exe));
+    os.listener_result = Ok(vec![77331]);
+    let report = check_profile(&mut os, "basalt-1", 5, &profile);
+    let dto = report.diagnostic_dto("not_run", Some("basalt 0.9.1"));
+    let text = dto.to_clipboard_text();
+
+    assert!(text.contains("basalt 0.9.1"));
+    assert!(text.contains("\"busy_http_status\": 401"));
+    assert!(text.contains("\"ready_http_status\": 200"));
+    for forbidden in [
+        "SENTINEL-BEARER-SECRET",
+        "SENTINEL-BODY-PROMPT-SECRET",
+        "SENTINEL-USER",
+        "SENTINEL-ENGINE-NAME",
+        "start-secret.bat",
+        "basalt.exe",
+        "77331",
+        &recorder.endpoint,
+        "/v1/requests",
+        "/health",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "diagnostic DTO leaked forbidden sentinel {forbidden:?}: {text}"
+        );
+    }
+    recorder.join();
+}
+
+#[test]
+fn collapse_same_tree_roots_handles_basalt_topology_and_preserves_independent_ambiguity() {
+    use super::collapse_same_tree_roots;
+
+    // Single Basalt instance: root basalt.exe (100) -> python (101) -> python (102) -> worker basalt.exe (103).
+    let root = fixture_found(100, 10, r"C:\AI\basalt\basalt.exe");
+    let worker = fixture_found(103, 40, r"C:\AI\basalt\basalt.exe");
+    let py1 = fixture_found(101, 20, r"C:\AI\basalt\venv\python.exe");
+    let py2 = fixture_found(102, 30, r"C:\AI\basalt\venv\python.exe");
+
+    let mut os = FakeOs::new();
+    os.descendants_by_pid
+        .insert(100, vec![py1.clone(), py2.clone(), worker.clone()]);
+    let collapsed = collapse_same_tree_roots(&mut os, vec![root.clone(), worker.clone()]).unwrap();
+    assert_eq!(collapsed, vec![root.clone()]);
+
+    // Two independent Basalt roots (100 -> 103 and 200 -> 203): must remain 2 roots (Ambiguous).
+    let root2 = fixture_found(200, 50, r"C:\AI\basalt\basalt.exe");
+    let worker2 = fixture_found(203, 80, r"C:\AI\basalt\basalt.exe");
+    os.descendants_by_pid.insert(200, vec![worker2.clone()]);
+    let ambiguous =
+        collapse_same_tree_roots(&mut os, vec![root.clone(), worker, root2.clone(), worker2])
+            .unwrap();
+    assert_eq!(ambiguous, vec![root, root2]);
+}
+
+#[test]
+fn descendant_owned_listener_passes_check_and_probes_while_external_owner_refuses() {
+    use super::check_profile;
+
+    let recorder = Recorder::start(vec![
+        Scripted::new(200, br#"{"concurrency":{"running":0,"queued":0}}"#.to_vec()),
+        Scripted::new(200, b"ok".to_vec()),
+    ]);
+    let mut profile = probe_profile(
+        &recorder.endpoint,
+        Some(BusyProbe::JsonAllZero {
+            path: "/v1/status".into(),
+            fields: vec![
+                vec!["concurrency".into(), "running".into()],
+                vec!["concurrency".into(), "queued".into()],
+            ],
+        }),
+        Some(ReadyProbe::HttpStatus {
+            path: "/health".into(),
+        }),
+    );
+    profile.target_exe = r"C:\AI\basalt\basalt.exe".into();
+    profile.stop = Some(StopMethod::Terminate);
+
+    let root = fixture_found(1000, 10, &profile.target_exe);
+    let server_py = fixture_found(1002, 30, r"C:\AI\basalt\venv\python.exe");
+    let worker = fixture_found(1003, 40, &profile.target_exe);
+
+    // Listener owned by verified descendant python.exe (1002): passes check and runs probes.
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(root.clone());
+    os.descendants_result = Some(Ok(vec![server_py.clone(), worker.clone()]));
+    os.listener_result = Ok(vec![1002]);
+    let report = check_profile(&mut os, "basalt-1", 1, &profile);
+    assert!(report.ok, "expected ok, got: {:?}", report);
+    assert_eq!(report.listener_state, "matched");
+    assert_eq!(report.busy_state, "idle");
+    assert_eq!(report.ready_state, "ready");
+    recorder.join();
+
+    // Listener owned by an unrelated PID outside the tree (9999): refused with neutral error.
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(root);
+    os.descendants_result = Some(Ok(vec![server_py, worker]));
+    os.listener_result = Ok(vec![9999]);
+    let report = check_profile(&mut os, "basalt-1", 1, &profile);
+    assert!(!report.ok);
+    assert_eq!(report.listener_state, "conflict");
+    assert_eq!(report.error_category.as_deref(), Some("listener_conflict"));
+}
+
+#[test]
+fn stop_descendants_journals_and_terminates_verified_tree_leaf_to_root_and_refuses_when_disabled() {
+    let root = fixture_found(100, 10, r"C:\AI\engine\engine.exe");
+    let mid = fixture_found(101, 20, r"C:\AI\engine\python.exe");
+    let leaf = fixture_found(102, 30, r"C:\AI\engine\engine.exe");
+    let binding = custom_binding();
+    let games = [fixture_game()];
+
+    // 1. Default stop_descendants = false: Terminate refuses when descendants exist.
+    let mut profile = unmonitored_profile();
+    profile.allow_unmonitored_interrupt = true;
+    profile.stop_descendants = false;
+    let clock = FakeClock::default();
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(root.clone());
+    os.descendants_result = Some(Ok(vec![mid.clone(), leaf.clone()]));
+    os.listener_result = Ok(vec![101]);
+    os.launch_result = Ok(fixture_launch());
+    let adapter = Adapter::with_clock(
+        os,
+        clock.clone(),
+        binding.clone(),
+        profile.clone(),
+        Box::new(NoClaims),
+    )
+    .unwrap();
+    let mut coord = Coordinator::new(
+        adapter,
+        MemoryStore::default(),
+        vec![binding.clone()],
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(
+        coord
+            .advance(Intent::Pause, &games, Duration::ZERO, &mut || false)
+            .unwrap(),
+        Step::Captured
+    );
+    let _ = coord
+        .advance(Intent::Pause, &games, Duration::from_secs(1), &mut || false)
+        .unwrap();
+    assert_eq!(coord.statuses()["custom-fixture"].state, State::Failed);
+    assert!(coord.runtime.os.terminated.is_empty());
+
+    // 2. Opt-in stop_descendants = true: journals descendants, terminates leaf -> mid -> root,
+    //    and completes pause once root, descendants, and listener are all gone.
+    profile.stop_descendants = true;
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(root.clone());
+    os.descendants_result = Some(Ok(vec![mid.clone(), leaf.clone()]));
+    os.listener_result = Ok(vec![101]);
+    os.launch_result = Ok(fixture_launch());
+    let mut pids = std::collections::BTreeSet::from([100, 101, 102]);
+    os.alive_pids = Some(pids.clone());
+    let adapter = Adapter::with_clock(
+        os,
+        clock.clone(),
+        binding.clone(),
+        profile,
+        Box::new(NoClaims),
+    )
+    .unwrap();
+    let mut coord = Coordinator::new(
+        adapter,
+        MemoryStore::default(),
+        vec![binding],
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+
+    assert_eq!(
+        coord
+            .advance(Intent::Pause, &games, Duration::ZERO, &mut || false)
+            .unwrap(),
+        Step::Captured
+    );
+    assert_eq!(
+        coord
+            .advance(Intent::Pause, &games, Duration::from_secs(1), &mut || false)
+            .unwrap(),
+        Step::Advanced
+    );
+    // Terminate dispatched in leaf-to-root order: 102, 101, 100.
+    let term_pids: Vec<u32> = coord
+        .runtime
+        .os
+        .terminated
+        .iter()
+        .map(|(p, _)| *p)
+        .collect();
+    assert_eq!(term_pids, vec![102, 101, 100]);
+    let saved = coord.store.saved.as_ref().unwrap();
+    assert_eq!(saved.providers[0].payload.captured_descendants.len(), 2);
+    assert_eq!(saved.providers[0].payload.captured_descendants[0].pid, 101);
+    assert_eq!(saved.providers[0].payload.captured_descendants[1].pid, 102);
+
+    // While descendant 102 is still alive, pause is NOT verified stopped yet.
+    pids.remove(&100);
+    pids.remove(&101);
+    coord.runtime.os.alive_pids = Some(pids.clone());
+    coord.runtime.os.observation = Observation::Absent;
+    coord.runtime.os.descendants_result = Some(Ok(Vec::new()));
+    coord.runtime.os.listener_result = Ok(Vec::new());
+    clock.advance(Duration::from_secs(1));
+    let _ = coord
+        .advance(Intent::Pause, &games, Duration::from_secs(2), &mut || false)
+        .unwrap();
+    assert!(!coord.pause_complete());
+
+    // Once descendant 102 also exits, VerifyStop completes pause cleanly after retry backoff.
+    pids.remove(&102);
+    coord.runtime.os.alive_pids = Some(pids);
+    clock.advance(Duration::from_secs(6));
+    let step_done = coord
+        .advance(Intent::Pause, &games, Duration::from_secs(10), &mut || {
+            false
+        })
+        .unwrap();
+    assert_eq!(step_done, Step::Advanced);
+    assert!(coord.pause_complete());
+    assert!(
+        coord.store.saved.as_ref().unwrap().providers[0]
+            .payload
+            .pause_complete
+    );
+}
+
+#[test]
+fn external_restart_during_pause_verify_stop_halts_cleanly() {
+    let root = fixture_found(100, 10, r"C:\AI\engine\engine.exe");
+    let restarted = fixture_found(999, 500, r"C:\AI\engine\engine.exe");
+    let binding = custom_binding();
+    let games = [fixture_game()];
+
+    let mut profile = unmonitored_profile();
+    profile.allow_unmonitored_interrupt = true;
+    profile.stop_descendants = true;
+
+    let clock = FakeClock::default();
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(root);
+    os.listener_result = Ok(vec![100]);
+    os.launch_result = Ok(fixture_launch());
+    os.alive_pids = Some(std::collections::BTreeSet::from([100]));
+
+    let adapter = Adapter::with_clock(
+        os,
+        clock.clone(),
+        binding.clone(),
+        profile,
+        Box::new(NoClaims),
+    )
+    .unwrap();
+    let mut coord = Coordinator::new(
+        adapter,
+        MemoryStore::default(),
+        vec![binding],
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+
+    assert_eq!(
+        coord
+            .advance(Intent::Pause, &games, Duration::ZERO, &mut || false)
+            .unwrap(),
+        Step::Captured
+    );
+    assert_eq!(
+        coord
+            .advance(Intent::Pause, &games, Duration::from_secs(1), &mut || false)
+            .unwrap(),
+        Step::Advanced
+    );
+
+    // Original PID 100 exited, but an external process restarted a new instance (PID 999).
+    coord.runtime.os.alive_pids = Some(std::collections::BTreeSet::from([999]));
+    coord.runtime.os.observation = Observation::One(restarted);
+    coord.runtime.os.listener_result = Ok(vec![999]);
+    clock.advance(Duration::from_secs(1));
+    let _ = coord
+        .advance(Intent::Pause, &games, Duration::from_secs(2), &mut || false)
+        .unwrap();
+    assert_eq!(coord.statuses()["custom-fixture"].state, State::Failed);
+    assert!(!coord.pause_complete());
+    // Must not loop-terminate the newly spawned external instance.
+    assert_eq!(coord.runtime.os.terminated.len(), 1);
+    assert_eq!(coord.runtime.os.terminated[0].0, 100);
+}
+
+#[test]
+fn verify_stop_defers_while_captured_same_exe_worker_finishes_exiting_and_launcher_restore_allows_new_cwd()
+ {
+    let root = fixture_found(100, 10, r"C:\AI\engine\engine.exe");
+    let worker = fixture_found(102, 30, r"C:\AI\engine\engine.exe");
+    let binding = custom_binding();
+    let games = [fixture_game()];
+
+    let mut profile = unmonitored_profile();
+    profile.allow_unmonitored_interrupt = true;
+    profile.stop_descendants = true;
+
+    let clock = FakeClock::default();
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(root.clone());
+    os.descendants_result = Some(Ok(vec![worker.clone()]));
+    os.listener_result = Ok(vec![100]);
+    os.launch_result = Ok(Launch {
+        command_line: r#""C:\AI\engine\engine.exe" --serve"#.into(),
+        directory: r"C:\Users\original-shell".into(),
+    });
+    os.alive_pids = Some(std::collections::BTreeSet::from([100, 102]));
+
+    let adapter = Adapter::with_clock(
+        os,
+        clock.clone(),
+        binding.clone(),
+        profile,
+        Box::new(NoClaims),
+    )
+    .unwrap();
+    let mut coord = Coordinator::new(
+        adapter,
+        MemoryStore::default(),
+        vec![binding],
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+
+    assert_eq!(
+        coord
+            .advance(Intent::Pause, &games, Duration::ZERO, &mut || false)
+            .unwrap(),
+        Step::Captured
+    );
+    assert_eq!(
+        coord
+            .advance(Intent::Pause, &games, Duration::from_secs(1), &mut || false)
+            .unwrap(),
+        Step::Advanced
+    );
+
+    // Root 100 exited first while captured GPU worker 102 (same exe!) is still tearing down VRAM:
+    // observe() sees One(worker 102). Must defer as InferenceBusy, NOT flag external restart!
+    coord.runtime.os.alive_pids = Some(std::collections::BTreeSet::from([102]));
+    coord.runtime.os.observation = Observation::One(worker);
+    coord.runtime.os.descendants_result = Some(Ok(Vec::new()));
+    coord.runtime.os.listener_result = Ok(Vec::new());
+    clock.advance(Duration::from_secs(1));
+    let _ = coord
+        .advance(Intent::Pause, &games, Duration::from_secs(2), &mut || false)
+        .unwrap();
+    assert_eq!(coord.statuses()["custom-fixture"].state, State::Deferred);
+    assert!(!coord.pause_complete());
+
+    // Once worker 102 finishes tearing down, VerifyStop completes pause cleanly.
+    coord.runtime.os.alive_pids = Some(std::collections::BTreeSet::new());
+    coord.runtime.os.observation = Observation::Absent;
+    clock.advance(Duration::from_secs(6));
+    assert_eq!(
+        coord
+            .advance(Intent::Pause, &games, Duration::from_secs(10), &mut || {
+                false
+            })
+            .unwrap(),
+        Step::Advanced
+    );
+    assert!(coord.pause_complete());
+
+    // Restore: GamePause runs the verified launcher, which spawns PID 200 in its configured CWD
+    // (different from the original shell CWD). Must complete cleanly without rejecting the CWD diff.
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(
+        coord
+            .advance(
+                Intent::Restore,
+                &games,
+                Duration::from_secs(11),
+                &mut || false
+            )
+            .unwrap(),
+        Step::Advanced
+    );
+    let relaunched = fixture_found(200, 500, r"C:\AI\engine\engine.exe");
+    coord.runtime.os.observation = Observation::One(relaunched);
+    coord.runtime.os.listener_result = Ok(vec![200]);
+    coord.runtime.os.launch_result = Ok(Launch {
+        command_line: r#""C:\AI\engine\engine.exe" --serve"#.into(),
+        directory: r"C:\AI\engine".into(),
+    });
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(
+        coord
+            .advance(
+                Intent::Restore,
+                &games,
+                Duration::from_secs(12),
+                &mut || false
+            )
+            .unwrap(),
+        Step::Advanced
+    );
+    assert_eq!(
+        coord
+            .advance(
+                Intent::Restore,
+                &games,
+                Duration::from_secs(13),
+                &mut || false
+            )
+            .unwrap(),
+        Step::Completed
+    );
+    assert!(coord.store.saved.is_none());
+}
+
+#[test]
+fn tampered_launcher_preserves_stopped_verified_and_restored_script_content_recovers_across_mtime()
+{
+    let profile = unmonitored_profile();
+    let binding = custom_binding();
+    let mut os = FakeOs::new();
+    os.observation = Observation::One(fixture_found(4242, 7, &profile.target_exe));
+    os.launch_result = Ok(fixture_launch());
+    let mut entry = capture_fixture_snapshot(&profile, &mut os, &binding);
+    entry.payload.stage = Stage::StoppedVerified;
+    entry.payload.pause_complete = true;
+    let journal = Journal {
+        schema: 3,
+        session: crate::recovery::Session {
+            games: vec![fixture_game()],
+            intent: Intent::Pause,
+        },
+        providers: vec![entry],
+    };
+
+    // Mutate launcher content -> refusal must leave journal at StoppedVerified (not StartIntent).
+    let mut tampered_os = FakeOs::new();
+    tampered_os.observation = Observation::Absent;
+    tampered_os.fingerprints.insert(
+        profile.launcher.path.clone(),
+        FileFingerprint {
+            size: 140,
+            modified: 1_700_000_099,
+            content: Some("b".repeat(64)),
+            identity: (1, 100),
+        },
+    );
+    let adapter = Adapter::new(
+        tampered_os,
+        binding.clone(),
+        profile.clone(),
+        Box::new(NoClaims),
+    )
+    .unwrap();
+    let mut coord = Coordinator::new(
+        adapter,
+        MemoryStore::default(),
+        vec![binding.clone()],
+        Some(journal),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    coord
+        .advance(
+            Intent::Restore,
+            &[fixture_game()],
+            Duration::ZERO,
+            &mut || false,
+        )
+        .unwrap();
+    assert_eq!(coord.statuses()[&binding.id].state, State::Failed);
+    assert!(coord.runtime.os.launched.is_empty());
+    let retained = coord.journal().unwrap().clone();
+    assert_eq!(retained.providers[0].payload.stage, Stage::StoppedVerified);
+
+    // Restore original script bytes + identity with a newer mtime (e.g. saved back in editor) ->
+    // fresh coordinator launches cleanly without hitting a false StartIntent lost-receipt error.
+    let mut restored_os = FakeOs::new();
+    restored_os.observation = Observation::Absent;
+    restored_os.fingerprints.insert(
+        profile.launcher.path.clone(),
+        FileFingerprint {
+            size: 128,
+            modified: 1_700_000_555,
+            content: Some("a".repeat(64)),
+            identity: (1, 100),
+        },
+    );
+    let adapter = Adapter::new(restored_os, binding.clone(), profile, Box::new(NoClaims)).unwrap();
+    let mut coord = Coordinator::new(
+        adapter,
+        MemoryStore::default(),
+        vec![binding],
+        Some(retained),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(
+        coord
+            .advance(
+                Intent::Restore,
+                &[fixture_game()],
+                Duration::ZERO,
+                &mut || false,
+            )
+            .unwrap(),
+        Step::Advanced
+    );
+    assert_eq!(coord.runtime.os.launched.len(), 1);
 }

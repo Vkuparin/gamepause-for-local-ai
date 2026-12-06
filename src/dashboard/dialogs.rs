@@ -76,6 +76,7 @@ impl Dashboard {
             Modal::Remove(..) => "Remove custom game?",
             Modal::Resume(..) => "Resume AI while a game is running?",
             Modal::Verify => "Test live pause and restore?",
+            Modal::VerifyCustomEngine { .. } => "Test custom engine pause and restore?",
             Modal::ReplaceLM(_) => "Replace loaded LM Studio models?",
             Modal::Help => "Keyboard and controls",
             Modal::Discard => "Discard unsaved settings?",
@@ -119,6 +120,17 @@ impl Dashboard {
                     });
                 },
                 Modal::Verify=> {ui.label("This live test captures settings, unloads models and restores them. It can interrupt current inference. Recovery safeguards and fresh game checks remain in force.");},
+                Modal::VerifyCustomEngine { name, .. } => {
+                    ui.label(format!(
+                        "This stops and restarts {name}. Active requests may be interrupted; \
+                         unsaved in-memory state may be lost. Other engines are not tested."
+                    ));
+                    ui.colored_label(
+                        p.muted,
+                        "External clients can still send requests during the test; configured busy \
+                         checks and fresh game guards remain active.",
+                    );
+                }
                 Modal::Discard=> {ui.label("Advanced has edits that were not saved. Discard them and go back to games, or keep editing.");},
                 Modal::Help=> {ui.label("Tab / Shift+Tab moves focus. Enter / Space activates controls. Arrow keys select table rows. Escape closes this dialog or returns to Games. F1 opens this help. Closing the dashboard keeps the tray watcher running. Quit uses the existing safe shutdown path.");},
             }
@@ -129,7 +141,7 @@ impl Dashboard {
                 // Cancel is first in keyboard order. Dangerous actions require explicit activation.
                 if first {cancel_button.request_focus();}
                 cancel=cancel_button.clicked();
-                let label=match modal {Modal::Add{..}=>"Add game",Modal::Rename(..)=>"Rename",Modal::Remove(..)=>"Remove",Modal::Resume(..)=>"Resume AI",Modal::Verify=>"Test round-trip",Modal::ReplaceLM(_)=>"Unload current and restore saved",Modal::Discard=>"Discard",Modal::Help=>""};
+                let label=match modal {Modal::Add{..}=>"Add game",Modal::Rename(..)=>"Rename",Modal::Remove(..)=>"Remove",Modal::Resume(..)=>"Resume AI",Modal::Verify=>"Test round-trip",Modal::VerifyCustomEngine{..}=>"Test pause & restore",Modal::ReplaceLM(_)=>"Unload current and restore saved",Modal::Discard=>"Discard",Modal::Help=>""};
                 if !label.is_empty(){accepted=ui.add_enabled(!s.commands.settings_pending,Button::new(label).fill(p.selected).stroke(Stroke::new(1.0_f32,p.accent))).clicked();}
             });
         });
@@ -209,6 +221,23 @@ impl Dashboard {
                         return;
                     }
                     self.validation="The test is no longer available. Wait for games, recovery or current work to finish.".into();
+                }
+                Modal::VerifyCustomEngine { id, revision, .. } => {
+                    if crate::ui_commands::verify_custom_available(s, id)
+                        && *revision == s.settings_revision
+                    {
+                        crate::app::request_verify_custom(
+                            &self.shared,
+                            &self.tx,
+                            id.clone(),
+                            *revision,
+                        );
+                        return;
+                    }
+                    self.validation = "The custom engine test is no longer available. Save and \
+                                       enable the profile and wait for games, recovery or current \
+                                       work to finish."
+                        .into();
                 }
                 Modal::Discard => {
                     self.discard_draft(s);

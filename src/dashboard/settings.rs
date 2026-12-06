@@ -11,9 +11,50 @@ use crate::{
 use eframe::egui::*;
 /// Carries unsaved Advanced edits over a change to the saved settings: a value
 /// the draft did not touch follows the saved settings, and one it did touch
-/// stays as typed. `None` when the result is not a valid configuration.
+/// stays as typed. Providers are merged by stable `id` (never array index) so
+/// adding, removing or reordering custom engines never misapplies edits.
+/// Returns `None` when the result is not a valid configuration.
 pub(super) fn rebase_draft(base: &Config, draft: &Config, saved: &Config) -> Option<Config> {
     use serde_json::Value;
+    fn merge_providers(base: &[Value], draft: &[Value], saved: &[Value]) -> Option<Value> {
+        if draft == base {
+            return Some(Value::Array(saved.to_vec()));
+        }
+        if saved == base {
+            return Some(Value::Array(draft.to_vec()));
+        }
+        fn by_id(list: &[Value]) -> std::collections::BTreeMap<&str, &Value> {
+            list.iter()
+                .filter_map(|v| v.get("id").and_then(Value::as_str).map(|id| (id, v)))
+                .collect()
+        }
+        let base_map = by_id(base);
+        let saved_map = by_id(saved);
+        let draft_ids: std::collections::BTreeSet<&str> = draft
+            .iter()
+            .filter_map(|v| v.get("id").and_then(Value::as_str))
+            .collect();
+        let mut out = Vec::new();
+        for item in draft {
+            let id = item.get("id").and_then(Value::as_str)?;
+            let merged = match (base_map.get(id), saved_map.get(id)) {
+                (Some(b), Some(s)) => merge(b, item, s),
+                (None, Some(s)) if item == *s => item.clone(),
+                (None, Some(_)) => return None, // Conflicting addition of same ID.
+                (Some(b), None) if item == *b => continue, // Removed in saved, untouched in draft.
+                (Some(_), None) => return None, // Edited in draft, removed in saved.
+                (None, None) => item.clone(),   // Newly added in draft.
+            };
+            out.push(merged);
+        }
+        for item in saved {
+            let id = item.get("id").and_then(Value::as_str)?;
+            if !draft_ids.contains(id) && !base_map.contains_key(id) {
+                out.push(item.clone());
+            }
+        }
+        Some(Value::Array(out))
+    }
     fn merge(base: &Value, draft: &Value, saved: &Value) -> Value {
         if draft == base {
             return saved.clone();
@@ -49,8 +90,16 @@ pub(super) fn rebase_draft(base: &Config, draft: &Config, saved: &Config) -> Opt
         }
     }
     let value = |config: &Config| serde_json::to_value(config).ok();
-    let merged: Config =
-        serde_json::from_value(merge(&value(base)?, &value(draft)?, &value(saved)?)).ok()?;
+    let (base_v, draft_v, saved_v) = (value(base)?, value(draft)?, value(saved)?);
+    let mut merged_v = merge(&base_v, &draft_v, &saved_v);
+    if let (Some(b), Some(d), Some(s)) = (
+        base_v.get("providers").and_then(Value::as_array),
+        draft_v.get("providers").and_then(Value::as_array),
+        saved_v.get("providers").and_then(Value::as_array),
+    ) {
+        merged_v["providers"] = merge_providers(b, d, s)?;
+    }
+    let merged: Config = serde_json::from_value(merged_v).ok()?;
     merged.validate().ok()?;
     Some(merged)
 }
@@ -101,6 +150,7 @@ impl Dashboard {
                     (SettingsPage::Ollama, "Ollama"),
                     (SettingsPage::Hermes, "Hermes"),
                     (SettingsPage::Apps, "Other apps"),
+                    (SettingsPage::CustomEngines, "Custom engines"),
                     (SettingsPage::Recovery, "Recovery"),
                     (SettingsPage::Diagnostics, "Diagnostics"),
                 ] {
@@ -108,6 +158,9 @@ impl Dashboard {
                         .selectable_label(self.settings_page == page, label)
                         .clicked()
                     {
+                        if self.settings_page != page {
+                            self.custom_editor.clear_sensitive();
+                        }
                         self.settings_page = page;
                         self.validation.clear();
                     }
@@ -244,6 +297,9 @@ impl Dashboard {
                         });
                         self.save_bar(ui,s,p);
                     },
+                    SettingsPage::CustomEngines=> {
+                        self.custom_engines_page(ui,s,p);
+                    },
                     SettingsPage::Recovery=> {
                         ui.heading("Pause and recovery");
                         numeric(ui,"Restore after games exit (seconds)",&mut self.edit_config.restore_delay_seconds,&mut self.dirty);
@@ -275,6 +331,7 @@ impl Dashboard {
         self.edit_revision = s.revision;
         self.dirty = false;
         self.validation.clear();
+        self.custom_editor.reset();
     }
     pub(super) fn save_bar(&mut self, ui: &mut Ui, s: &Shared, p: Palette) {
         ui.add_space(design::GAP);

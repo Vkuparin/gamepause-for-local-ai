@@ -367,13 +367,14 @@ pub fn file_identity(path: &str) -> Result<Option<(u64, u64)>> {
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_SHARE_READ: u32 = 1;
     const FILE_SHARE_WRITE: u32 = 2;
+    const FILE_SHARE_DELETE: u32 = 4;
     const OPEN_EXISTING: u32 = 3;
     let wide = crate::wide(path);
     let raw = unsafe {
         CreateFileW(
             wide.as_ptr(),
             FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null(),
             OPEN_EXISTING,
             0,
@@ -439,10 +440,41 @@ pub fn scan_images(name: &str) -> Result<Vec<Found>> {
     Ok(found)
 }
 
-/// Live children of a process, verified while both are observed. This is
-/// deliberately conservative: any live child might own GPU or VRAM the
-/// parent does not, and a positive answer blocks automatic termination.
-pub fn children(parent: u32) -> Result<Vec<Found>> {
+/// Whether a child process is Windows's own console host (`System32\conhost.exe`),
+/// which Windows spawns as a direct child of any `CREATE_NEW_CONSOLE` server
+/// and which holds no GPU/VRAM resources.
+fn is_system_conhost(path: &str) -> bool {
+    let mut buffer = [0u16; 260];
+    let length = unsafe {
+        windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+        )
+    };
+    if length == 0 || length as usize > buffer.len() {
+        return false;
+    }
+    let system_conhost =
+        std::path::PathBuf::from(String::from_utf16_lossy(&buffer[..length as usize]))
+            .join("conhost.exe");
+    crate::discovery::same_path(path, &system_conhost.to_string_lossy())
+}
+
+/// Live direct children of a process, verified by parent PID and creation order.
+pub fn children(parent: u32, parent_created_at: u64) -> Result<Vec<Found>> {
+    walk_tree(parent, parent_created_at, false)
+}
+
+/// All live verified descendants of a root process (BFS order, shallowest first;
+/// reverse for leaf-to-root shutdown). Takes one Toolhelp snapshot and only opens
+/// processes whose parent chain connects back to `root_pid`, verifying
+/// `child.created_at >= parent.created_at` at every edge and ignoring
+/// `System32\conhost.exe`.
+pub fn descendants(root_pid: u32, root_created_at: u64) -> Result<Vec<Found>> {
+    walk_tree(root_pid, root_created_at, true)
+}
+
+fn walk_tree(root_pid: u32, root_created_at: u64, recursive: bool) -> Result<Vec<Found>> {
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
         bail!("Could not list running processes");
@@ -450,26 +482,46 @@ pub fn children(parent: u32) -> Result<Vec<Found>> {
     let snapshot = Handle(snapshot);
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-    let mut found = Vec::new();
+    let mut edges: Vec<(u32, u32)> = Vec::new();
     let mut more = unsafe { Process32FirstW(snapshot.0, &mut entry) } != 0;
     while more {
-        if entry.th32ParentProcessID == parent
-            && entry.th32ProcessID != parent
-            && let Some((path, birth)) = inventory_identity(entry.th32ProcessID)?
-        {
-            if found.len() >= super::MAX_PROCESSES {
-                bail!("Too many child processes; termination stays unknown");
-            }
-            found.push(Found {
-                pid: entry.th32ProcessID,
-                created_at: birth,
-                parent,
-                path,
-            });
+        if entry.th32ProcessID != entry.th32ParentProcessID {
+            edges.push((entry.th32ProcessID, entry.th32ParentProcessID));
         }
         more = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
     }
     enumeration_finished(unsafe { GetLastError() })?;
+
+    let mut found = Vec::new();
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(root_pid);
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((root_pid, root_created_at));
+    while let Some((parent_pid, parent_birth)) = queue.pop_front() {
+        for &(child_pid, ppid) in &edges {
+            if ppid != parent_pid || !visited.insert(child_pid) {
+                continue;
+            }
+            let Some((path, birth)) = inventory_identity(child_pid)? else {
+                continue;
+            };
+            if birth < parent_birth || is_system_conhost(&path) {
+                continue;
+            }
+            if found.len() >= super::MAX_PROCESSES {
+                bail!("Too many descendant processes; residency stays unknown");
+            }
+            found.push(Found {
+                pid: child_pid,
+                created_at: birth,
+                parent: parent_pid,
+                path,
+            });
+            if recursive {
+                queue.push_back((child_pid, birth));
+            }
+        }
+    }
     Ok(found)
 }
 

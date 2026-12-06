@@ -773,7 +773,7 @@ fn same_provider(configured: &Binding, captured: &Binding) -> Result<()> {
         || configured.kind != captured.kind
         || configured.payload_version != captured.payload_version
         || configured.guarantee != captured.guarantee
-        || if matches!(configured.kind, Kind::Process | Kind::Hermes) {
+        || if matches!(configured.kind, Kind::Process | Kind::Hermes | Kind::Custom) {
             configured.configured_endpoint != captured.configured_endpoint
         } else {
             normalized_endpoint(&configured.configured_endpoint)?
@@ -787,6 +787,7 @@ fn same_provider(configured: &Binding, captured: &Binding) -> Result<()> {
 pub(crate) fn validate_bindings<'a>(bindings: impl Iterator<Item = &'a Binding>) -> Result<()> {
     let mut ids = BTreeSet::new();
     let mut kinds = BTreeSet::new();
+    let mut custom_count = 0usize;
     let mut routes = BTreeMap::new();
     for binding in bindings {
         if binding.id.is_empty()
@@ -798,9 +799,16 @@ pub(crate) fn validate_bindings<'a>(bindings: impl Iterator<Item = &'a Binding>)
             || binding.payload_version == 0
             || binding.guarantee == Guarantee::MonitorOnly
             || !ids.insert(&binding.id)
-            || !kinds.insert(binding.kind as u8)
+            || (binding.kind != Kind::Custom && !kinds.insert(binding.kind as u8))
         {
             bail!("Unsupported or duplicate provider binding; recovery retained");
+        }
+        if binding.kind == Kind::Custom {
+            custom_count += 1;
+            if custom_count > 8 || binding != &crate::custom_engine::binding(&binding.id) {
+                bail!("Unsupported custom engine provider binding; recovery retained");
+            }
+            continue;
         }
         if binding.kind == Kind::Hermes {
             if binding != &crate::hermes_session::binding(&binding.id) {

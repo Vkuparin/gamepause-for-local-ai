@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 
 use super::config::{CustomProfile, StopMethod};
-use super::launch::{LaunchReceipt, LauncherPlan};
+use super::launch::{LaunchReceipt, LauncherEvidence, LauncherPlan, capture_evidence};
 use crate::process_session::{Found, Launch};
 
 /// What the engine executable path currently resolves to, decided without
@@ -46,6 +46,10 @@ pub struct Helper {
     created_at: u64,
     handle: HANDLE,
 }
+// SAFETY: `handle` is an owned Win32 kernel process handle (or null in unit
+// fakes), never a thread-affine UI handle (HWND); moving it between threads
+// and closing it on Drop is sound.
+unsafe impl Send for Helper {}
 
 impl Helper {
     pub(crate) fn new(pid: u32, created_at: u64, handle: HANDLE) -> Self {
@@ -97,8 +101,11 @@ pub enum StopResult {
 /// Confirmation state after a stop dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Confirmation {
-    /// The instance is still running; recovery is retained.
+    /// The stop helper or terminating process is still running; recovery is retained.
     Running,
+    /// The stop command exited 0, but the captured instance is still alive;
+    /// callers may keep waiting up to `stop_timeout_secs` before failing.
+    CommandExitedStillRunning,
     /// The instance is provably gone.
     Stopped,
 }
@@ -121,8 +128,13 @@ pub trait EngineOs {
     fn observe(&mut self, path: &str) -> Result<Observation>;
     /// Start details (command line, working directory) of a live instance.
     fn launch_details(&mut self, found: &Found) -> Result<Launch>;
-    /// Live children of a process, if any are visible.
-    fn children(&mut self, pid: u32) -> Result<Vec<Found>>;
+    /// Live direct children of a process verified by parent PID and creation order.
+    fn children(&mut self, parent: &Found) -> Result<Vec<Found>>;
+    /// Full verified descendant tree of a root process (BFS order; reverse for
+    /// leaf-to-root shutdown). Defaults to direct children for simple fakes.
+    fn descendants(&mut self, root: &Found) -> Result<Vec<Found>> {
+        self.children(root)
+    }
     /// Whether the exact instance is still alive.
     fn alive(&mut self, found: &Found) -> Result<bool>;
     /// Request termination of one exact instance, checking the sealed start
@@ -140,6 +152,17 @@ pub trait EngineOs {
     fn helper_exited(&mut self, helper: &Helper) -> Result<HelperState>;
     /// Process ids listening on a local port right now.
     fn listener_owners(&mut self, port: u16) -> Result<Vec<u32>>;
+    /// Resolve a launcher or stop script path and capture its read-only
+    /// fingerprint without starting anything.
+    fn resolve_launcher(
+        &mut self,
+        path: &str,
+        working_dir: Option<&str>,
+    ) -> Result<(LauncherPlan, LauncherEvidence)> {
+        let plan = super::native::resolve_plan(path, working_dir)?;
+        let evidence = capture_evidence(&plan)?;
+        Ok((plan, evidence))
+    }
 }
 
 /// Decide what the executable path resolves to. Candidates must already
@@ -187,6 +210,45 @@ pub fn classify(
         1 => Observation::One(matching.into_iter().next().unwrap()),
         _ => Observation::Ambiguous(matching),
     }
+}
+
+/// When multiple live processes share the configured executable's file
+/// identity (for example Basalt's launcher `basalt.exe serve ...` and its
+/// descendant worker `basalt.exe --serve --model ...`), collapse any match
+/// that sits inside another match's verified descendant tree. Two independent
+/// instances still return two roots and remain `Observation::Ambiguous`.
+pub fn collapse_same_tree_roots<O: EngineOs + ?Sized>(
+    os: &mut O,
+    matches: Vec<Found>,
+) -> Result<Vec<Found>> {
+    if matches.len() <= 1 {
+        return Ok(matches);
+    }
+    let mut nested = std::collections::HashSet::new();
+    for candidate in &matches {
+        for desc in os.descendants(candidate)? {
+            nested.insert((desc.pid, desc.created_at));
+        }
+    }
+    let roots: Vec<Found> = matches
+        .into_iter()
+        .filter(|m| !nested.contains(&(m.pid, m.created_at)))
+        .collect();
+    Ok(roots)
+}
+
+/// Whether `owner_pid` is either `root.pid` itself or a verified descendant
+/// inside `root`'s process tree. Used to validate engines like Basalt whose
+/// HTTP listener runs in a child `python.exe` while refusing proxies or
+/// external supervisors outside the tree.
+pub fn pid_in_tree<O: EngineOs + ?Sized>(os: &mut O, root: &Found, owner_pid: u32) -> Result<bool> {
+    if owner_pid == root.pid {
+        return Ok(true);
+    }
+    Ok(os
+        .descendants(root)?
+        .iter()
+        .any(|child| child.pid == owner_pid))
 }
 
 /// Whether a live observation is still the captured instance: pid, creation
@@ -246,11 +308,6 @@ pub fn stop_target<O: EngineOs + ?Sized>(
     if !same_instance(&live, &captured.found) {
         bail!("The engine instance changed since capture; stop refused");
     }
-    // Live children may own resources the parent does not; automatic
-    // termination waits for them to be gone.
-    if !os.children(live.pid)?.is_empty() {
-        bail!("The engine has live child processes; automatic termination is refused");
-    }
     let stop = profile
         .stop
         .as_ref()
@@ -261,6 +318,20 @@ pub fn stop_target<O: EngineOs + ?Sized>(
             Ok(StopResult::CommandIssued(helper))
         }
         StopMethod::Terminate => {
+            let descendants = os.descendants(&live)?;
+            if !descendants.is_empty() {
+                if !profile.stop_descendants {
+                    bail!(
+                        "The engine has live child processes; automatic termination is refused \
+                         unless stopping verified child processes is explicitly enabled"
+                    );
+                }
+                // Stop verified descendants leaf-to-root first, checking each
+                // exact (pid, created_at, path) on its live handle before killing.
+                for child in descendants.iter().rev() {
+                    os.terminate(child, None)?;
+                }
+            }
             os.terminate(&live, Some(&captured.launch))?;
             Ok(StopResult::TerminateIssued)
         }
@@ -286,13 +357,14 @@ pub fn confirm_stop<O: EngineOs + ?Sized>(
         ),
     }
     // The command's exit status proves nothing on its own: the instance
-    // itself must be gone before stop is claimed.
+    // itself must be gone before stop is claimed. If it is still shutting
+    // down after exit 0, report CommandExitedStillRunning so the adapter can
+    // bound the wait by stop_timeout_secs without ever falling back to kill.
     match os.observe(&profile.target_exe)? {
         Observation::Absent => Ok(Confirmation::Stopped),
-        Observation::One(found) if same_instance(&found, &captured.found) => bail!(
-            "The stop command exited cleanly but the engine is still running; recovery is \
-             retained"
-        ),
+        Observation::One(found) if same_instance(&found, &captured.found) => {
+            Ok(Confirmation::CommandExitedStillRunning)
+        }
         Observation::One(_) => {
             bail!("A different instance now holds the engine path; recovery is retained")
         }

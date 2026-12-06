@@ -18,6 +18,7 @@ use serde_json::Value;
 
 use super::config::{BusyProbe, CustomProfile, ProbeValue, ReadyProbe, validate_probe_path};
 use super::target::EngineOs;
+use crate::process_session::Found;
 
 /// Response cap: 256 KiB. The reader asks for cap+1 bytes, so an oversized
 /// body is detected without reading all of it.
@@ -55,8 +56,8 @@ pub enum BusyObservation {
 pub enum ReadyObservation {
     /// The configured probe passed (HTTP 200, or exact typed equality).
     Ready,
-    /// The server answered with documented unavailability (HTTP 5xx) or a
-    /// correct-typed mismatch: it is up and says it cannot serve yet.
+    /// The server answered with HTTP 503 Service Unavailable (loading) or a
+    /// correct-typed JSON mismatch: it is up and says it cannot serve yet.
     NotReady,
     /// No usable evidence: a failure that says nothing about engine state.
     Unknown(ProbeCategory),
@@ -210,13 +211,35 @@ impl Probe {
         os: &mut dyn EngineOs,
         expected_pid: u32,
     ) -> BusyCheck {
+        self.busy_target(profile, os, expected_pid, None)
+    }
+
+    /// Busy round that accepts a listener owned by `root` OR any verified
+    /// descendant in `root`'s process tree (e.g. Basalt's Python HTTP server
+    /// child). Refuses listeners outside the tree (proxies / supervisors).
+    pub fn busy_in_tree(
+        &self,
+        profile: &CustomProfile,
+        os: &mut dyn EngineOs,
+        root: &Found,
+    ) -> BusyCheck {
+        self.busy_target(profile, os, root.pid, Some(root))
+    }
+
+    fn busy_target(
+        &self,
+        profile: &CustomProfile,
+        os: &mut dyn EngineOs,
+        expected_pid: u32,
+        tree_root: Option<&Found>,
+    ) -> BusyCheck {
         let Some(BusyProbe::JsonAllZero { path, fields }) = profile.busy.as_ref() else {
             return BusyCheck {
                 observation: BusyObservation::Unmonitored,
                 diagnostic: self.diagnostic(profile, ProbeKind::Busy, None, None),
             };
         };
-        match self.round(profile, path, os, expected_pid) {
+        match self.round(profile, path, os, expected_pid, tree_root) {
             Round::Body(body) => {
                 let value = match serde_json::from_slice::<Value>(&body) {
                     Ok(value) => value,
@@ -271,6 +294,27 @@ impl Probe {
         os: &mut dyn EngineOs,
         expected_pid: u32,
     ) -> ReadyCheck {
+        self.ready_target(profile, os, expected_pid, None)
+    }
+
+    /// Readiness round that accepts a listener owned by `root` OR any verified
+    /// descendant in `root`'s process tree (e.g. Basalt's Python HTTP server).
+    pub fn ready_in_tree(
+        &self,
+        profile: &CustomProfile,
+        os: &mut dyn EngineOs,
+        root: &Found,
+    ) -> ReadyCheck {
+        self.ready_target(profile, os, root.pid, Some(root))
+    }
+
+    fn ready_target(
+        &self,
+        profile: &CustomProfile,
+        os: &mut dyn EngineOs,
+        expected_pid: u32,
+        tree_root: Option<&Found>,
+    ) -> ReadyCheck {
         let Some(ready) = profile.ready.as_ref() else {
             return ReadyCheck {
                 observation: ReadyObservation::ProcessOnly,
@@ -285,7 +329,7 @@ impl Probe {
                 expected,
             } => (path.as_str(), Some((field.as_slice(), expected))),
         };
-        match self.round(profile, path, os, expected_pid) {
+        match self.round(profile, path, os, expected_pid, tree_root) {
             Round::Body(body) => {
                 let observation = match expectation {
                     // The only documented success is HTTP 200.
@@ -305,14 +349,12 @@ impl Probe {
                 }
             }
             Round::Failed(failure) => {
-                // A 5xx is the server explicitly reporting that it cannot
-                // serve yet (RFC 9110 section 15.6): documented not-ready
-                // evidence. Every other failure says nothing about engine
-                // state and is Unknown — never Ready.
+                // HTTP 503 Service Unavailable is the standard documented
+                // "loading / not ready yet" response. Other 5xx errors
+                // (500/502/504) and 4xx/transport failures say nothing reliable
+                // about engine readiness and remain Unknown — never Ready.
                 let not_ready = failure.category == ProbeCategory::HttpStatus
-                    && failure
-                        .http_status
-                        .is_some_and(|status| (500..=599).contains(&status));
+                    && failure.http_status == Some(503);
                 let observation = if not_ready {
                     ReadyObservation::NotReady
                 } else {
@@ -345,6 +387,7 @@ impl Probe {
         path: &str,
         os: &mut dyn EngineOs,
         expected_pid: u32,
+        tree_root: Option<&Found>,
     ) -> Round {
         if validate_probe_path(path).is_err() {
             return Round::Failed(ProbeFailure {
@@ -352,9 +395,9 @@ impl Probe {
                 http_status: None,
             });
         }
-        // The endpoint's listener must belong to the tracked process and
-        // nothing else, before the request. A failed query is a mismatch.
-        if !listener_is_tracked(os, self.port, expected_pid) {
+        // The endpoint's listener must belong to the tracked process (or a
+        // verified descendant when `tree_root` is provided) and nothing else.
+        if !listener_is_tracked(os, self.port, expected_pid, tree_root) {
             return Round::Failed(ProbeFailure {
                 category: ProbeCategory::ListenerMismatch,
                 http_status: None,
@@ -371,12 +414,7 @@ impl Probe {
         };
         let url = format!("http://{}{path}", self.endpoint);
         let bounded = get_bounded(&url, bearer.as_deref(), self.deadline);
-        // Re-check around the request: only the tracked process's own
-        // listener may produce evidence, so a mismatch invalidates
-        // whatever the round returned. This does not claim to eliminate
-        // races with third-party processes; it binds the evidence that was
-        // actually collected.
-        if !listener_is_tracked(os, self.port, expected_pid) {
+        if !listener_is_tracked(os, self.port, expected_pid, tree_root) {
             return Round::Failed(ProbeFailure {
                 category: ProbeCategory::ListenerMismatch,
                 http_status: None,
@@ -385,7 +423,7 @@ impl Probe {
         match bounded {
             Ok(bounded) if bounded.status == 200 => Round::Body(bounded.body),
             Ok(bounded) => Round::Failed(ProbeFailure {
-                category: if (300..399).contains(&bounded.status) {
+                category: if (300..=399).contains(&bounded.status) {
                     ProbeCategory::Redirect
                 } else {
                     ProbeCategory::HttpStatus
@@ -546,14 +584,27 @@ fn is_timeout(transport: &ureq::Transport) -> bool {
     false
 }
 
-/// The endpoint's listener must be the tracked process and nothing else:
-/// one owner, that exact pid. A failed query or any other owner set is a
-/// mismatch — the probe never touches a listener it cannot attribute.
-fn listener_is_tracked(os: &mut dyn EngineOs, port: u16, expected_pid: u32) -> bool {
-    match os.listener_owners(port) {
-        Ok(owners) => owners.len() == 1 && owners[0] == expected_pid,
-        Err(_) => false,
+/// The endpoint's listener must be the tracked process (or, when `tree_root`
+/// is supplied, a verified descendant in that process tree) and nothing else.
+fn listener_is_tracked(
+    os: &mut dyn EngineOs,
+    port: u16,
+    expected_pid: u32,
+    tree_root: Option<&Found>,
+) -> bool {
+    let Ok(owners) = os.listener_owners(port) else {
+        return false;
+    };
+    if owners.len() != 1 {
+        return false;
     }
+    if owners[0] == expected_pid {
+        return true;
+    }
+    tree_root.is_some_and(|root| {
+        os.descendants(root)
+            .is_ok_and(|desc| desc.iter().any(|child| child.pid == owners[0]))
+    })
 }
 
 /// Walk explicit object key vectors. No JSONPath, regex or expressions:

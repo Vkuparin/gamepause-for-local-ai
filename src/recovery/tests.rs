@@ -334,3 +334,98 @@ fn optional_provider_completion_retains_old_envelopes_and_rejects_inconsistent_i
     assert!(save(&fixture.path(), Some(&journal)).is_err());
     assert_eq!(fs::read(fixture.path()).unwrap(), original);
 }
+
+#[test]
+fn mixed_journal_with_two_custom_providers_round_trips_and_rejects_bad_custom_entries() {
+    let fixture = Fixture::new();
+    let mut config = Config::default();
+    let make_profile = |name: &str, exe: &str| crate::custom_engine::CustomProfile {
+        name: name.into(),
+        preset: crate::custom_engine::Preset::Generic,
+        target_exe: exe.into(),
+        launcher: crate::custom_engine::Launcher {
+            path: r"C:\AI\custom\start.bat".into(),
+            working_dir: None,
+        },
+        stop: Some(crate::custom_engine::StopMethod::Terminate),
+        stop_descendants: false,
+        allow_unmonitored_interrupt: true,
+        accept_launcher_model_state: true,
+        endpoint: None,
+        busy: None,
+        ready: None,
+        startup_timeout_secs: 180,
+        stop_timeout_secs: 15,
+    };
+    let p1 = make_profile("Basalt", r"C:\AI\basalt\basalt.exe");
+    let p2 = make_profile("Strata", r"C:\AI\strata\strata.exe");
+    config.providers.push(crate::config::Provider::Custom {
+        id: "custom-a".into(),
+        enabled: true,
+        profile: Box::new(p1.clone()),
+    });
+    config.providers.push(crate::config::Provider::Custom {
+        id: "custom-b".into(),
+        enabled: true,
+        profile: Box::new(p2.clone()),
+    });
+    let hex = "ab".repeat(32);
+    let make_snap = |id: &str, exe: &str| crate::custom_engine::Snapshot {
+        version: 1,
+        provider_id: id.into(),
+        target_exe: exe.into(),
+        sealed_profile: hex.clone(),
+        original_pid: 1001,
+        original_created_at: 42,
+        captured_descendants: Vec::new(),
+        sealed_launch: hex.clone(),
+        sealed_stop: hex.clone(),
+        sealed_evidence: hex.clone(),
+        sealed_stop_evidence: String::new(),
+        launch_receipt: None,
+        stop_receipt: None,
+        replacement: None,
+        stage: crate::custom_engine::Stage::StoppedVerified,
+        pause_complete: true,
+    };
+    let lm_snap = snapshot("unloaded", true);
+    let journal = Journal {
+        schema: 3,
+        session: Session {
+            games: lm_snap.games.clone(),
+            intent: Intent::Pause,
+        },
+        providers: vec![
+            Entry {
+                binding: Binding::capture(&config, &lm_snap).unwrap(),
+                payload: Payload::LMStudio(lm_snap),
+                restore_complete: false,
+            },
+            Entry {
+                binding: crate::custom_engine::binding("custom-a"),
+                payload: Payload::Custom(make_snap("custom-a", &p1.target_exe)),
+                restore_complete: false,
+            },
+            Entry {
+                binding: crate::custom_engine::binding("custom-b"),
+                payload: Payload::Custom(make_snap("custom-b", &p2.target_exe)),
+                restore_complete: false,
+            },
+        ],
+    };
+    save(&fixture.path(), Some(&journal)).unwrap();
+    let loaded = load(&fixture.path(), &config).unwrap().unwrap();
+    assert_eq!(loaded, journal);
+
+    // Mismatched provider_id vs binding id is refused without deleting source.
+    let mut bad = journal.clone();
+    if let Payload::Custom(ref mut s) = bad.providers[1].payload {
+        s.provider_id = "other-id".into();
+    }
+    assert!(save(&fixture.path(), Some(&bad)).is_err());
+
+    // Wrong custom route is refused.
+    let mut bad_route = journal;
+    bad_route.providers[1].binding.endpoint = "127.0.0.1:8080".into();
+    assert!(save(&fixture.path(), Some(&bad_route)).is_err());
+}

@@ -39,14 +39,15 @@ impl<B: Backend> Engine<B> {
             &mut self.ollama_runtime,
             &mut self.process_runtime,
             &mut self.hermes_runtime,
+            &mut self.custom_runtime,
         )
         .with_progress(progress);
         let mut bindings = runtime.bindings()?;
-        if let Some(kind) = self
-            .verify_scope
-            .or(only_lm.then_some(crate::provider::Kind::LMStudio))
-        {
-            bindings.retain(|binding| binding.kind == kind);
+        let scope = self.verify_scope.clone().or_else(|| {
+            only_lm.then_some(super::VerifyScope::Kind(crate::provider::Kind::LMStudio))
+        });
+        if let Some(scope) = scope {
+            bindings.retain(|binding| scope.matches(binding));
         }
         let overhead = bindings.len().saturating_mul(2).saturating_add(4);
         let mut coordinator = if let Some(memory) = memory {
@@ -111,7 +112,16 @@ impl<B: Backend> Engine<B> {
                         .reports(now)
                         .into_iter()
                         .filter(|status| status.state == State::Failed)
-                        .map(|status| format!("{}: {}", status.kind.name(), status.error))
+                        .map(|status| {
+                            let label = self
+                                .config
+                                .providers
+                                .iter()
+                                .find(|p| p.id() == status.id)
+                                .map(|p| p.display_name())
+                                .unwrap_or_else(|| status.kind.name());
+                            format!("{label}: {}", status.error)
+                        })
                         .collect::<Vec<_>>();
                     if !failures.is_empty() {
                         bail!("{}", failures.join("; "));
@@ -153,6 +163,7 @@ impl<B: Backend> Engine<B> {
                                     crate::recovery::Payload::Process(snapshot) => {
                                         snapshot.pause_units()
                                     }
+                                    crate::recovery::Payload::Custom(snapshot) => snapshot.units(),
                                 })
                                 .sum::<usize>()
                         })
@@ -188,6 +199,7 @@ impl<B: Backend> Engine<B> {
                         crate::recovery::Payload::Ollama(snapshot) => snapshot.units(),
                         crate::recovery::Payload::Hermes(snapshot) => snapshot.units(),
                         crate::recovery::Payload::Process(snapshot) => snapshot.units(),
+                        crate::recovery::Payload::Custom(snapshot) => snapshot.units(),
                     })
                     .sum::<usize>()
                     .saturating_mul(2)
@@ -210,16 +222,17 @@ impl<B: Backend> Engine<B> {
             &mut self.ollama_runtime,
             &mut self.process_runtime,
             &mut self.hermes_runtime,
+            &mut self.custom_runtime,
         )
         .with_progress(progress);
         let mut bindings = runtime.bindings()?;
         // Raw field comparison is an LM capability; verification scopes each
-        // phase to the provider it is testing.
-        if let Some(kind) = self
-            .verify_scope
-            .or(compare.then_some(crate::provider::Kind::LMStudio))
-        {
-            bindings.retain(|binding| binding.kind == kind);
+        // phase to the provider (or exact custom ID) it is testing.
+        let scope = self.verify_scope.clone().or_else(|| {
+            compare.then_some(super::VerifyScope::Kind(crate::provider::Kind::LMStudio))
+        });
+        if let Some(scope) = scope {
+            bindings.retain(|binding| scope.matches(binding));
         }
         let mut coordinator = if let Some(memory) = memory {
             Coordinator::resume(
@@ -274,7 +287,16 @@ impl<B: Backend> Engine<B> {
                             .reports(now)
                             .into_iter()
                             .filter(|status| !status.error.is_empty())
-                            .map(|status| format!("{}: {}", status.kind.name(), status.error))
+                            .map(|status| {
+                                let label = self
+                                    .config
+                                    .providers
+                                    .iter()
+                                    .find(|p| p.id() == status.id)
+                                    .map(|p| p.display_name())
+                                    .unwrap_or_else(|| status.kind.name());
+                                format!("{label}: {}", status.error)
+                            })
                             .collect::<Vec<_>>();
                         bail!("{}; recovery retained", failures.join("; "));
                     }

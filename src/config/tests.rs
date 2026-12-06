@@ -379,3 +379,111 @@ fn hotkey_text_needs_a_real_modifier_and_exactly_one_key() {
             .is_empty()
     );
 }
+
+fn sample_custom_profile(
+    name: &str,
+    exe: &str,
+    port: Option<u16>,
+) -> crate::custom_engine::CustomProfile {
+    crate::custom_engine::CustomProfile {
+        name: name.into(),
+        preset: crate::custom_engine::Preset::Generic,
+        target_exe: exe.into(),
+        launcher: crate::custom_engine::Launcher {
+            path: r"C:\AI\custom\start.bat".into(),
+            working_dir: None,
+        },
+        stop: Some(crate::custom_engine::StopMethod::Terminate),
+        stop_descendants: false,
+        allow_unmonitored_interrupt: true,
+        accept_launcher_model_state: true,
+        endpoint: port.map(|p| crate::custom_engine::Endpoint {
+            address: format!("127.0.0.1:{p}"),
+            sealed_bearer: None,
+        }),
+        busy: None,
+        ready: None,
+        startup_timeout_secs: 180,
+        stop_timeout_secs: 15,
+    }
+}
+
+#[test]
+fn custom_providers_round_trip_and_enforce_caps_and_uniqueness() {
+    let mut config = Config::default();
+    config.providers.push(Provider::Custom {
+        id: "basalt-main".into(),
+        enabled: true,
+        profile: Box::new(sample_custom_profile(
+            "Basalt",
+            r"C:\AI\basalt\basalt.exe",
+            Some(8080),
+        )),
+    });
+    config.providers.push(Provider::Custom {
+        id: "strata-main".into(),
+        enabled: true,
+        profile: Box::new(sample_custom_profile(
+            "Strata",
+            r"C:\AI\strata\strata.exe",
+            Some(8081),
+        )),
+    });
+    config.validate().unwrap();
+    let json = serde_json::to_string(&config).unwrap();
+    let decoded = Config::parse(&json).unwrap();
+    assert_eq!(decoded, config);
+
+    // Duplicate executable across enabled Custom profiles is rejected even on different ports.
+    let mut dup_exe = config.clone();
+    if let Provider::Custom { profile, .. } = &mut dup_exe.providers[5] {
+        profile.target_exe = r"c:\ai\basalt\BASALT.EXE".into();
+    }
+    assert!(dup_exe.validate().is_err());
+
+    // Duplicate executable across enabled Custom and enabled Process is rejected.
+    let mut dup_proc = config.clone();
+    if let Provider::Process { apps, .. } = &mut dup_proc.providers[2] {
+        apps.push(ProcessApp {
+            name: "Basalt".into(),
+            path: r"C:\AI\basalt\basalt.exe".into(),
+            relaunch: true,
+        });
+    }
+    assert!(dup_proc.validate().is_err());
+
+    // Endpoint collision with a built-in provider (LM Studio 1234) is rejected.
+    let mut dup_builtin = config.clone();
+    if let Provider::Custom { profile, .. } = &mut dup_builtin.providers[4] {
+        profile.endpoint = Some(crate::custom_engine::Endpoint {
+            address: "localhost:1234".into(),
+            sealed_bearer: None,
+        });
+    }
+    assert!(dup_builtin.validate().is_err());
+
+    // Endpoint collision between two enabled Custom profiles is rejected.
+    let mut dup_custom_ep = config.clone();
+    if let Provider::Custom { profile, .. } = &mut dup_custom_ep.providers[5] {
+        profile.endpoint = Some(crate::custom_engine::Endpoint {
+            address: "localhost:8080".into(),
+            sealed_bearer: None,
+        });
+    }
+    assert!(dup_custom_ep.validate().is_err());
+
+    // More than 8 custom profiles is rejected.
+    let mut nine = Config::default();
+    for i in 0..9 {
+        nine.providers.push(Provider::Custom {
+            id: format!("custom-{i}"),
+            enabled: false,
+            profile: Box::new(sample_custom_profile(
+                &format!("Engine {i}"),
+                &format!(r"C:\AI\e{i}\engine{i}.exe"),
+                None,
+            )),
+        });
+    }
+    assert!(nine.validate().is_err());
+}

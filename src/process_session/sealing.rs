@@ -8,6 +8,28 @@ use anyhow::{Context, Result, bail};
 pub fn seal(launch: &Launch) -> Result<String> {
     seal_value(launch)
 }
+/// Cryptographic SHA-256 hex digest using Windows CNG (`BCryptHash`).
+/// Deterministic across Rust toolchains and processes.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> Result<String> {
+    use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
+    let mut output = [0u8; 32];
+    let len = u32::try_from(bytes.len()).context("Data exceeds hash input bounds")?;
+    if unsafe {
+        BCryptHash(
+            BCRYPT_SHA256_ALG_HANDLE,
+            std::ptr::null(),
+            0,
+            bytes.as_ptr(),
+            len,
+            output.as_mut_ptr(),
+            output.len() as u32,
+        )
+    } < 0
+    {
+        bail!("Windows cryptography could not compute SHA-256 digest");
+    }
+    Ok(output.iter().map(|b| format!("{b:02x}")).collect())
+}
 pub(crate) fn seal_value<T: serde::Serialize>(value: &T) -> Result<String> {
     let plain = serde_json::to_vec(value)?;
     Ok(protect(&plain, true)?

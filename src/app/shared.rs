@@ -38,6 +38,14 @@ pub enum Action {
     Disable,
     Refresh,
     Verify,
+    CheckCustomEngine {
+        id: String,
+        revision: u64,
+    },
+    VerifyCustomEngine {
+        id: String,
+        revision: u64,
+    },
     Doctor,
     PowerChanged,
     Quit,
@@ -93,11 +101,21 @@ pub struct Shared {
     pub discovery_errors: std::collections::BTreeMap<String, String>,
     pub settings_error: String,
     pub revision: u64,
+    /// Monotonic revision incremented only when saved `config` changes, so
+    /// cached custom-engine check/test results detect stale settings accurately.
+    pub settings_revision: u64,
     pub discovery_ready: bool,
     /// P2-1: the latest round-trip verify report, for the dashboard/CLI to
     /// render. `None` until a verify has been run.
     pub verify_report: Option<crate::engine::VerifyReport>,
     pub verifying: bool,
+    /// Latest read-only check report per custom engine ID.
+    pub custom_checks: std::collections::BTreeMap<String, crate::custom_engine::CheckReport>,
+    /// Custom engine IDs currently running a read-only check (coalesces duplicates).
+    pub custom_check_pending: std::collections::BTreeSet<String>,
+    /// Latest scoped live test report per custom engine ID, tagged with settings_revision.
+    pub custom_verify_reports:
+        std::collections::BTreeMap<String, (u64, crate::engine::VerifyReport)>,
     pub pause_completions: u64,
     pub restore_completions: u64,
     pub provider_statuses: Vec<crate::coordinator::Report>,
@@ -207,6 +225,11 @@ impl Shared {
                 .iter()
                 .any(|report| report.kind == kind && report.pending)
     }
+    pub fn provider_pending_id(&self, id: &str) -> bool {
+        self.provider_statuses
+            .iter()
+            .any(|report| report.id == id && report.pending)
+    }
     pub fn controls(&self) -> ControlState {
         ControlState {
             activity: if self.verifying {
@@ -281,6 +304,103 @@ pub fn request_verify(state: &SharedState, tx: &mpsc::Sender<Action>) {
             .send(Action::Tracked {
                 id,
                 action: Box::new(Action::Verify),
+            })
+            .is_err()
+        {
+            shared.verifying = false;
+            shared
+                .commands
+                .update(id, Outcome::Failed, "The control worker is unavailable.");
+        }
+    }
+}
+pub fn request_check_custom(
+    state: &SharedState,
+    tx: &mpsc::Sender<Action>,
+    profile_id: String,
+    revision: u64,
+) {
+    if let Ok(mut shared) = state.lock() {
+        if !shared.config.advanced_settings_visible {
+            shared.commands.local(
+                Outcome::Failed,
+                "Advanced settings is hidden; show it before checking custom engines.",
+            );
+            return;
+        }
+        if revision != shared.settings_revision {
+            shared.commands.local(
+                Outcome::Failed,
+                "Settings changed; save or review the current configuration first.",
+            );
+            return;
+        }
+        if !shared
+            .config
+            .providers
+            .iter()
+            .any(|p| p.kind() == crate::provider::Kind::Custom && p.id() == profile_id)
+        {
+            shared.commands.local(
+                Outcome::Failed,
+                "Save this custom engine profile before checking configuration.",
+            );
+            return;
+        }
+        if !shared.custom_check_pending.insert(profile_id.clone()) {
+            shared.commands.local(
+                Outcome::NoChange,
+                "A configuration check for this custom engine is already running.",
+            );
+            return;
+        }
+        shared.settings_error.clear();
+        let id = shared.commands.begin("Check custom engine requested.");
+        if tx
+            .send(Action::Tracked {
+                id,
+                action: Box::new(Action::CheckCustomEngine {
+                    id: profile_id.clone(),
+                    revision,
+                }),
+            })
+            .is_err()
+        {
+            shared.custom_check_pending.remove(&profile_id);
+            shared
+                .commands
+                .update(id, Outcome::Failed, "The control worker is unavailable.");
+        }
+    }
+}
+pub fn request_verify_custom(
+    state: &SharedState,
+    tx: &mpsc::Sender<Action>,
+    profile_id: String,
+    revision: u64,
+) {
+    if let Ok(mut shared) = state.lock() {
+        if !crate::ui_commands::verify_custom_available(&shared, &profile_id)
+            || revision != shared.settings_revision
+        {
+            shared.settings_error.clear();
+            shared.commands.local(
+                Outcome::Failed,
+                "Custom engine live test unavailable: save and enable the profile, close games, \
+                 finish recovery, and wait for active detection.",
+            );
+            return;
+        }
+        shared.settings_error.clear();
+        shared.verifying = true;
+        let id = shared.commands.begin("Test custom engine requested.");
+        if tx
+            .send(Action::Tracked {
+                id,
+                action: Box::new(Action::VerifyCustomEngine {
+                    id: profile_id,
+                    revision,
+                }),
             })
             .is_err()
         {

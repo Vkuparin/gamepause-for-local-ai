@@ -10,8 +10,8 @@ mod shared;
 
 pub use actions::remove_custom;
 pub use shared::{
-    Action, Shared, SharedState, local_result, request_action, request_core, request_quit,
-    request_verify,
+    Action, Shared, SharedState, local_result, request_action, request_check_custom, request_core,
+    request_quit, request_verify, request_verify_custom,
 };
 
 use crate::{
@@ -245,9 +245,13 @@ pub fn main(console: bool) -> Result<()> {
         discovery_errors: Default::default(),
         settings_error: String::new(),
         revision: 0,
+        settings_revision: 0,
         discovery_ready: false,
         verify_report: None,
         verifying: false,
+        custom_checks: Default::default(),
+        custom_check_pending: Default::default(),
+        custom_verify_reports: Default::default(),
         pause_completions: 0,
         restore_completions: 0,
         provider_statuses: vec![],
@@ -954,7 +958,7 @@ fn run(
                     ask_prompt.join(", ")
                 );
             }
-            let status = json!({"version":env!("CARGO_PKG_VERSION"),"implementation":"Rust","mode":engine.config.mode,"automation_enabled":engine.config.automation_enabled,"message":engine.message,"active_games":active,"installed_locations":games.len(),"detection_disabled":engine.disabled,"manual_pause":engine.manual_pause,"last_error":engine.last_error,"discovery_errors":errors,"inaccessible_processes":frame.inaccessible,"recovery_pending":engine.pending(),"provider_outcomes":engine.provider_statuses});
+            let status = status_payload(&engine, &active, games.len(), &errors, frame.inaccessible);
             if let Ok(mut shared) = state.lock() {
                 shared.restore_offer = engine.gameplay.offer();
                 shared.lm_loadout_offer = engine.lm_loadout_offer();
@@ -1075,6 +1079,35 @@ fn run(
     let _ = inventory_worker.join();
     Ok(())
 }
+/// Build the `status.json` snapshot published to the data directory.
+/// Existing top-level keys are a stable contract read by external supervisors
+/// and tooling; additive fields must never leak paths, tokens, or command lines.
+pub(crate) fn status_payload<B: crate::lmstudio::Backend>(
+    engine: &Engine<B>,
+    active_games: &[crate::processes::ActiveGame],
+    installed_locations: usize,
+    discovery_errors: &std::collections::BTreeMap<String, String>,
+    inaccessible_processes: usize,
+) -> Value {
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "implementation": "Rust",
+        "mode": engine.config.mode,
+        "automation_enabled": engine.config.automation_enabled,
+        "message": engine.message,
+        "active_games": active_games,
+        "installed_locations": installed_locations,
+        "detection_disabled": engine.disabled,
+        "manual_pause": engine.manual_pause,
+        "last_error": engine.last_error,
+        "discovery_errors": discovery_errors,
+        "inaccessible_processes": inaccessible_processes,
+        "recovery_pending": engine.pending(),
+        "pending_providers": engine.pending_providers(),
+        "provider_outcomes": engine.provider_statuses,
+    })
+}
+
 /// Install a global panic hook (P0-3): any panic on any thread is appended to
 /// the app log with its message and location, then the previous hook is run so
 /// the default behavior (and any debugger output) is preserved. Best-effort:

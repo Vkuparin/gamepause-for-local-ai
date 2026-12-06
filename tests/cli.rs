@@ -32,7 +32,9 @@ fn enabled_ollama_is_left_alone_in_observation() {
                 *enabled = true;
                 *route = endpoint.clone();
             }
-            config::Provider::Process { .. } | config::Provider::Hermes { .. } => (),
+            config::Provider::Process { .. }
+            | config::Provider::Hermes { .. }
+            | config::Provider::Custom { .. } => (),
         }
     }
     config.validate().unwrap();
@@ -86,6 +88,12 @@ fn observation_watcher_uses_background_detection_without_touching_pending_recove
         serde_json::from_slice(&std::fs::read(fixture.0.join("status.json")).unwrap()).unwrap();
     assert_eq!(status["mode"], "observe");
     assert_eq!(status["recovery_pending"], true);
+    let pending = status["pending_providers"].as_array().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["id"], "lmstudio-main");
+    assert_eq!(pending[0]["kind"], "lmstudio");
+    assert_eq!(pending[0]["pause_complete"], false);
+    assert_eq!(pending[0]["restore_complete"], false);
 }
 struct Fixture(PathBuf);
 impl Fixture {
@@ -273,7 +281,9 @@ fn doctor_skips_disabled_provider_endpoints() {
                 *enabled = false;
                 *endpoint = listener.local_addr().unwrap().to_string();
             }
-            config::Provider::Process { .. } | config::Provider::Hermes { .. } => (),
+            config::Provider::Process { .. }
+            | config::Provider::Hermes { .. }
+            | config::Provider::Custom { .. } => (),
         }
     }
     write_json(&fixture.0.join("config.json"), &config).unwrap();

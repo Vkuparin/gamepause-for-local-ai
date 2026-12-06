@@ -3,8 +3,8 @@
 //! endpoints beyond the suggested address and nothing enabled.
 
 use super::config::{
-    CustomProfile, DEFAULT_STARTUP_TIMEOUT_SECS, DEFAULT_STOP_TIMEOUT_SECS, Endpoint, Launcher,
-    Preset,
+    BusyProbe, CustomProfile, DEFAULT_STARTUP_TIMEOUT_SECS, DEFAULT_STOP_TIMEOUT_SECS, Endpoint,
+    Launcher, Preset, ReadyProbe,
 };
 
 /// What an "Add engine" entry starts from. Templates are classification
@@ -28,9 +28,11 @@ impl PresetTemplate {
             suggested_address: None,
         }
     }
-    /// Experimental until ticket 09 validates the exact deployment: no busy
-    /// fields, no claimed readiness, no prefilled stop command and no force
-    /// permission.
+    /// Experimental (force-only tree stop validated live on Windows Basalt
+    /// v0.7.0; see `docs/VALIDATION.md`): pre-populates only Basalt v0.7.0's
+    /// live-observed read-only probes (`/v1/status` concurrency counts and
+    /// `/health` HTTP 200), with no prefilled stop command, no force
+    /// permission, and disabled by default.
     pub fn basalt() -> Self {
         Self {
             preset: Preset::Basalt,
@@ -46,6 +48,21 @@ impl PresetTemplate {
     /// refused by `CustomProfile::validate`; the user must still choose an
     /// engine program, startup script and stop method.
     pub fn draft_profile(&self) -> CustomProfile {
+        let (busy, ready) = match self.preset {
+            Preset::Basalt => (
+                Some(BusyProbe::JsonAllZero {
+                    path: "/v1/status".into(),
+                    fields: vec![
+                        vec!["concurrency".into(), "running".into()],
+                        vec!["concurrency".into(), "queued".into()],
+                    ],
+                }),
+                Some(ReadyProbe::HttpStatus {
+                    path: "/health".into(),
+                }),
+            ),
+            Preset::Generic => (None, None),
+        };
         CustomProfile {
             name: self.suggested_name.to_string(),
             preset: self.preset,
@@ -55,14 +72,15 @@ impl PresetTemplate {
                 working_dir: None,
             },
             stop: None,
+            stop_descendants: false,
             allow_unmonitored_interrupt: false,
             accept_launcher_model_state: false,
             endpoint: self.suggested_address.map(|address| Endpoint {
                 address: address.to_string(),
                 sealed_bearer: None,
             }),
-            busy: None,
-            ready: None,
+            busy,
+            ready,
             startup_timeout_secs: DEFAULT_STARTUP_TIMEOUT_SECS,
             stop_timeout_secs: DEFAULT_STOP_TIMEOUT_SECS,
         }

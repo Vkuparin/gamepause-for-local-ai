@@ -52,6 +52,7 @@ pub enum Payload {
     Ollama(crate::ollama_session::Snapshot),
     Process(crate::process_session::Snapshot),
     Hermes(crate::hermes_session::Snapshot),
+    Custom(crate::custom_engine::Snapshot),
 }
 impl Payload {
     pub fn lm(&self) -> Result<&Snapshot> {
@@ -104,7 +105,7 @@ impl Binding {
         let configured = config.providers.iter().find(|provider| provider.id() == self.id).context("Recovery provider ID is missing; restore its original configuration. Recovery retained")?;
         if !configured.enabled()
             || configured.kind() != self.kind
-            || (!matches!(self.kind, Kind::Process | Kind::Hermes)
+            || (!matches!(self.kind, Kind::Process | Kind::Hermes | Kind::Custom)
                 && config::normalized_endpoint(configured.endpoint())?
                     != config::normalized_endpoint(&self.configured_endpoint)?)
         {
@@ -135,7 +136,7 @@ impl Journal {
         if self.schema != 3 {
             bail!("Unsupported recovery format; source retained");
         }
-        if !(1..=4).contains(&self.providers.len()) {
+        if !(1..=12).contains(&self.providers.len()) {
             bail!("Unsupported recovery provider set; source retained");
         }
         crate::coordinator::validate_bindings(self.providers.iter().map(|entry| &entry.binding))?;
@@ -206,6 +207,16 @@ impl Journal {
                             && snapshot.stage != crate::hermes_session::Stage::Restored)
                     {
                         bail!("Hermes recovery binding/progress mismatch; source retained");
+                    }
+                }
+                (Payload::Custom(snapshot), Kind::Custom, Guarantee::ProcessRelaunch) => {
+                    snapshot.validate()?;
+                    if binding != &crate::custom_engine::binding(&binding.id)
+                        || snapshot.provider_id != binding.id
+                        || (self.session.intent == Intent::Restore && snapshot.pause_complete)
+                        || (entry.restore_complete && !snapshot.restore_finished())
+                    {
+                        bail!("Custom-engine recovery binding/progress mismatch; source retained");
                     }
                 }
                 _ => bail!("Recovery provider kind/payload/guarantee mismatch; source retained"),

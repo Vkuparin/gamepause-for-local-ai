@@ -351,8 +351,12 @@ impl Runtime for OllamaRef<'_> {
 pub struct ProcessRuntime {
     adapter: Option<crate::process_session::Adapter<crate::process_session::Windows>>,
     active: bool,
+    claims: Option<crate::ownership::SharedClaims>,
 }
 impl ProcessRuntime {
+    pub fn set_claims(&mut self, claims: crate::ownership::SharedClaims) {
+        self.claims = Some(claims);
+    }
     fn configure(&mut self, config: &Config) {
         let configured = config.providers.iter().find_map(|provider| match provider {
             crate::config::Provider::Process { id, apps, .. } if provider.enabled() => {
@@ -369,7 +373,11 @@ impl ProcessRuntime {
                 process_binding(id),
                 apps.clone(),
             )
-            .ok();
+            .ok()
+            .map(|adapter| match &self.claims {
+                Some(claims) => adapter.with_claims(claims.clone()),
+                None => adapter,
+            });
         }
     }
     fn adapter(
@@ -409,6 +417,125 @@ pub enum ProviderWork {
     Routed(Work<LMWork, crate::ollama_session::Work>),
     Process(crate::process_session::Work),
     Hermes(crate::hermes_session::Work),
+    Custom(crate::custom_engine::Work),
+}
+
+struct SharedClaimBoundary {
+    claims: crate::ownership::SharedClaims,
+}
+impl crate::custom_engine::ClaimBoundary for SharedClaimBoundary {
+    fn claim(
+        &self,
+        binding: &Binding,
+        profile: &crate::custom_engine::CustomProfile,
+    ) -> Result<()> {
+        let endpoint = profile.endpoint.as_ref().map(|e| e.address.as_str());
+        let endpoints: Vec<&str> = endpoint.into_iter().collect();
+        let exe_paths = [profile.target_exe.as_str()];
+        let mut guard = self
+            .claims
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Provider ownership lock is poisoned; control refused"))?;
+        guard.claim_targets(&binding.id, Kind::Custom, &endpoints, &exe_paths)
+    }
+}
+
+/// Engine-owned map of custom-engine adapters, keyed by stable provider ID.
+/// Production adapters receive shared cross-process executable & endpoint
+/// claims when wired; without claims, they fail closed via [`RefuseClaims`].
+#[derive(Default)]
+pub struct CustomRuntime {
+    adapters: std::collections::BTreeMap<
+        String,
+        crate::custom_engine::Adapter<crate::custom_engine::WindowsEngineOs>,
+    >,
+    errors: std::collections::BTreeMap<String, String>,
+    active: std::collections::BTreeSet<String>,
+    claims: Option<crate::ownership::SharedClaims>,
+}
+impl CustomRuntime {
+    pub fn set_claims(&mut self, claims: crate::ownership::SharedClaims) {
+        self.claims = Some(claims);
+    }
+    pub fn clear_except(&mut self, pending_ids: &std::collections::BTreeSet<String>) {
+        self.adapters.retain(|id, _| pending_ids.contains(id));
+        self.errors.retain(|id, _| pending_ids.contains(id));
+        self.active.retain(|id| pending_ids.contains(id));
+    }
+    fn configure(&mut self, config: &Config) {
+        self.active.clear();
+        for provider in &config.providers {
+            let crate::config::Provider::Custom {
+                id,
+                enabled,
+                profile,
+            } = provider
+            else {
+                continue;
+            };
+            if config.mode != "active" || !enabled {
+                self.errors.insert(
+                    id.clone(),
+                    "Custom engine is disabled or observation is active; recovery retained".into(),
+                );
+                continue;
+            }
+            self.active.insert(id.clone());
+            if !self.adapters.contains_key(id) {
+                let claims: Box<dyn crate::custom_engine::ClaimBoundary> = match &self.claims {
+                    Some(shared) => Box::new(SharedClaimBoundary {
+                        claims: shared.clone(),
+                    }),
+                    None => Box::new(crate::custom_engine::RefuseClaims),
+                };
+                let created = profile.validate_enabled().and_then(|()| {
+                    crate::custom_engine::Adapter::new(
+                        crate::custom_engine::WindowsEngineOs,
+                        crate::custom_engine::binding(id),
+                        (**profile).clone(),
+                        claims,
+                    )
+                });
+                match created {
+                    Ok(adapter) => {
+                        self.errors.remove(id);
+                        self.adapters.insert(id.clone(), adapter);
+                    }
+                    Err(error) => {
+                        self.errors.insert(id.clone(), format!("{error:#}"));
+                    }
+                }
+            }
+        }
+    }
+    fn adapter(
+        &mut self,
+        id: &str,
+    ) -> Result<&mut crate::custom_engine::Adapter<crate::custom_engine::WindowsEngineOs>> {
+        if !self.active.contains(id) {
+            let reason =
+                self.errors.get(id).map(String::as_str).unwrap_or(
+                    "Custom engine is disabled or observation is active; recovery retained",
+                );
+            bail!("{reason}");
+        }
+        if let Some(error) = self.errors.get(id) {
+            bail!("Custom engine control unavailable: {error}");
+        }
+        self.adapters.get_mut(id).ok_or_else(|| {
+            anyhow::anyhow!("Custom engine adapter is not configured; recovery retained")
+        })
+    }
+}
+fn custom_entry(entry: &Entry<Payload>) -> Result<Entry<crate::custom_engine::Snapshot>> {
+    match &entry.payload {
+        Payload::Custom(snapshot) if entry.binding.kind == Kind::Custom => Ok(Entry {
+            binding: entry.binding.clone(),
+            payload: snapshot.clone(),
+            restore_complete: entry.restore_complete,
+        }),
+        _ => bail!("Custom engine kind/payload mismatch; recovery retained"),
+    }
 }
 #[derive(Default)]
 pub struct HermesRuntime {
@@ -434,12 +561,15 @@ impl HermesRuntime {
                         .providers
                         .iter()
                         .filter(|p| p.enabled())
-                        .filter_map(|p| match p {
-                            crate::config::Provider::Process { apps, .. } => Some(apps),
-                            _ => None,
+                        .flat_map(|p| match p {
+                            crate::config::Provider::Process { apps, .. } => {
+                                apps.iter().map(|a| a.path.clone()).collect::<Vec<_>>()
+                            }
+                            crate::config::Provider::Custom { profile, .. } => {
+                                vec![profile.target_exe.clone()]
+                            }
+                            _ => Vec::new(),
                         })
-                        .flatten()
-                        .map(|a| a.path.clone())
                         .collect(),
                 );
                 crate::hermes_session::Adapter::new(backend, crate::hermes_session::binding(id))
@@ -473,6 +603,7 @@ pub struct Providers<'a, B: Backend> {
     pub router: Router<LMRuntime<B>, OllamaRef<'a>>,
     processes: &'a mut ProcessRuntime,
     hermes: &'a mut HermesRuntime,
+    custom: &'a mut CustomRuntime,
 }
 impl<'a, B: Backend> Providers<'a, B> {
     pub fn with_progress(mut self, progress: crate::lm_session::Progress) -> Self {
@@ -486,10 +617,12 @@ impl<'a, B: Backend> Providers<'a, B> {
         ollama: &'a mut OllamaRuntime,
         processes: &'a mut ProcessRuntime,
         hermes: &'a mut HermesRuntime,
+        custom: &'a mut CustomRuntime,
     ) -> Self {
         ollama.configure(&config);
         processes.configure(&config);
         hermes.configure(&config);
+        custom.configure(&config);
         Self {
             router: Router {
                 lm: LMRuntime::new(backend, config, verify_raw),
@@ -497,6 +630,7 @@ impl<'a, B: Backend> Providers<'a, B> {
             },
             processes,
             hermes,
+            custom,
         }
     }
 }
@@ -581,6 +715,9 @@ impl<B: Backend> Providers<'_, B> {
                 if provider.kind() == Kind::Hermes {
                     return Ok(crate::hermes_session::binding(provider.id()));
                 }
+                if provider.kind() == Kind::Custom {
+                    return Ok(crate::custom_engine::binding(provider.id()));
+                }
                 let endpoint = normalized_endpoint(provider.endpoint())?;
                 Ok(Binding {
                     id: provider.id().into(),
@@ -605,8 +742,10 @@ fn wrap(entry: &Entry<Payload>) -> Entry<Routed<Payload, crate::ollama_session::
         payload: match &entry.payload {
             Payload::LMStudio(_) => Routed::LMStudio(entry.payload.clone()),
             Payload::Ollama(snapshot) => Routed::Ollama(snapshot.clone()),
-            // Never reached: `Providers` handles process entries before routing.
-            Payload::Process(_) | Payload::Hermes(_) => Routed::LMStudio(entry.payload.clone()),
+            // Never reached: `Providers` handles process/hermes/custom entries before routing.
+            Payload::Process(_) | Payload::Hermes(_) | Payload::Custom(_) => {
+                Routed::LMStudio(entry.payload.clone())
+            }
         },
         restore_complete: entry.restore_complete,
     }
@@ -637,6 +776,14 @@ impl<B: Backend> Runtime for Providers<'_, B> {
                 restore_complete: entry.restore_complete,
             });
         }
+        if binding.kind == Kind::Custom {
+            let entry = self.custom.adapter(&binding.id)?.capture(binding, games)?;
+            return Ok(Entry {
+                binding: entry.binding,
+                payload: Payload::Custom(entry.payload),
+                restore_complete: entry.restore_complete,
+            });
+        }
         let entry = self.router.capture(binding, games)?;
         Ok(Entry {
             binding: entry.binding,
@@ -656,6 +803,24 @@ impl<B: Backend> Runtime for Providers<'_, B> {
                 _ => typed.payload.validate(),
             };
         }
+        if entry.binding.kind == Kind::Custom || matches!(entry.payload, Payload::Custom(_)) {
+            let typed = custom_entry(entry)?;
+            return match self.custom.adapters.get(&entry.binding.id) {
+                Some(adapter) if !entry.restore_complete => adapter.validate(&typed, games),
+                _ => {
+                    typed.payload.validate()?;
+                    if typed.payload.provider_id != typed.binding.id {
+                        bail!("Custom-engine snapshot provider ID does not match binding");
+                    }
+                    if typed.restore_complete
+                        && (typed.payload.pause_complete || !typed.payload.restore_finished())
+                    {
+                        bail!("Custom-engine completion conflicts with recovery progress");
+                    }
+                    Ok(())
+                }
+            };
+        }
         self.router.validate(&wrap(entry), games)
     }
     fn validate_transition(&self, original: &Payload, updated: &Payload) -> Result<()> {
@@ -666,6 +831,7 @@ impl<B: Backend> Runtime for Providers<'_, B> {
             (Payload::Ollama(old), Payload::Ollama(new)) => old.validate_transition(new),
             (Payload::Process(old), Payload::Process(new)) => old.validate_transition(new),
             (Payload::Hermes(old), Payload::Hermes(new)) => old.validate_transition(new),
+            (Payload::Custom(old), Payload::Custom(new)) => old.validate_transition(new),
             _ => bail!("Provider payload kind changed; all recovery retained"),
         }
     }
@@ -687,6 +853,14 @@ impl<B: Backend> Runtime for Providers<'_, B> {
                 snapshot.begin();
                 Ok(())
             }
+            Payload::Custom(snapshot) => {
+                if let Some(adapter) = self.custom.adapters.get(&snapshot.provider_id) {
+                    adapter.begin(snapshot, intent)
+                } else {
+                    snapshot.begin(intent);
+                    Ok(())
+                }
+            }
         }
     }
     fn complete(&self, payload: &Payload, intent: Intent) -> bool {
@@ -695,15 +869,24 @@ impl<B: Backend> Runtime for Providers<'_, B> {
             Payload::Ollama(snapshot) => intent == Intent::Pause && snapshot.pause_complete,
             Payload::Process(snapshot) => intent == Intent::Pause && snapshot.pause_complete,
             Payload::Hermes(snapshot) => intent == Intent::Pause && snapshot.pause_complete,
+            Payload::Custom(snapshot) => intent == Intent::Pause && snapshot.pause_complete,
         }
     }
     fn can_continue(&self, entry: &Entry<Payload>, intent: Intent) -> bool {
-        !matches!(entry.binding.kind, Kind::Process | Kind::Hermes)
-            && self.router.can_continue(&wrap(entry), intent)
+        !matches!(
+            entry.binding.kind,
+            Kind::Process | Kind::Hermes | Kind::Custom
+        ) && self.router.can_continue(&wrap(entry), intent)
     }
     fn retry(&self, binding: &Binding) {
         if binding.kind == Kind::Hermes {
             if let Some(adapter) = &self.hermes.adapter {
+                adapter.retry(binding);
+            }
+            return;
+        }
+        if binding.kind == Kind::Custom {
+            if let Some(adapter) = self.custom.adapters.get(&binding.id) {
                 adapter.retry(binding);
             }
             return;
@@ -716,6 +899,21 @@ impl<B: Backend> Runtime for Providers<'_, B> {
             Payload::Ollama(snapshot) => snapshot.note(),
             Payload::Process(snapshot) => snapshot.note(),
             Payload::Hermes(snapshot) => snapshot.note(),
+            Payload::Custom(snapshot) => {
+                if let Some(adapter) = self.custom.adapters.get(&snapshot.provider_id) {
+                    adapter.note(snapshot)
+                } else if snapshot.held()
+                    && snapshot
+                        .profile()
+                        .ok()
+                        .is_some_and(|profile| profile.ready.is_none())
+                {
+                    "Engine readiness is process-verified only; no readiness probe is configured."
+                        .into()
+                } else {
+                    String::new()
+                }
+            }
         }
     }
     fn plan(
@@ -740,6 +938,16 @@ impl<B: Backend> Runtime for Providers<'_, B> {
                 work: ProviderWork::Process(planned.work),
             });
         }
+        if entry.binding.kind == Kind::Custom {
+            let planned = self
+                .custom
+                .adapter(&entry.binding.id)?
+                .plan(&custom_entry(entry)?, intent)?;
+            return Ok(Planned {
+                checkpoint: Payload::Custom(planned.checkpoint),
+                work: ProviderWork::Custom(planned.work),
+            });
+        }
         let planned = self.router.plan(&wrap(entry), intent)?;
         Ok(Planned {
             checkpoint: unwrap(planned.checkpoint)?,
@@ -759,6 +967,13 @@ impl<B: Backend> Runtime for Providers<'_, B> {
                 let outcome = self.processes.adapter()?.execute(binding, work)?;
                 Ok(Outcome {
                     payload: Payload::Process(outcome.payload),
+                    restore_complete: outcome.restore_complete,
+                })
+            }
+            ProviderWork::Custom(work) => {
+                let outcome = self.custom.adapter(&binding.id)?.execute(binding, work)?;
+                Ok(Outcome {
+                    payload: Payload::Custom(outcome.payload),
                     restore_complete: outcome.restore_complete,
                 })
             }

@@ -88,6 +88,7 @@ pub(super) fn apply_action_detected(
                 shared.config.appearance = appearance;
                 shared.settings_error.clear();
                 shared.revision += 1;
+                shared.settings_revision += 1;
             }
         }
         Action::NotificationPreferences { visual, sound } => {
@@ -150,6 +151,13 @@ pub(super) fn apply_action_detected(
             verify_round_trip(engine, games, state, detection)?;
             return Ok(true);
         }
+        Action::CheckCustomEngine { id, revision } => {
+            check_custom_engine(engine, &id, revision, state)?;
+        }
+        Action::VerifyCustomEngine { id, revision } => {
+            verify_custom_engine(engine, &id, revision, games, state, detection)?;
+            return Ok(true);
+        }
         Action::Refresh => return Ok(true),
         Action::Quit | Action::PowerChanged => (),
     }
@@ -199,6 +207,9 @@ fn save_settings(
             .unwrap_or_default();
         shared.config = engine.config.clone();
         shared.revision += 1;
+        if result.is_ok() {
+            shared.settings_revision += 1;
+        }
     }
     result.is_ok()
 }
@@ -256,6 +267,7 @@ fn confirm_gameplay_restore(
             if let Ok(mut shared) = state.lock() {
                 shared.config = config.clone();
                 shared.revision += 1;
+                shared.settings_revision += 1;
             }
             Ok(())
         },
@@ -338,6 +350,93 @@ fn verify_round_trip(
     }
     Ok(())
 }
+/// Read-only custom-engine configuration check on the worker thread. Never
+/// holds the shared lock across OS/HTTP work, never takes claims or mutates.
+fn check_custom_engine(
+    engine: &Engine<OptionalBackend>,
+    id: &str,
+    revision: u64,
+    state: &SharedState,
+) -> Result<()> {
+    if !engine.config.advanced_settings_visible {
+        bail!("Advanced settings is hidden; stale check command refused");
+    }
+    if engine.activity.busy() {
+        bail!("Control work is currently active; wait before checking this engine");
+    }
+    let current_rev = state
+        .lock()
+        .map(|s| s.settings_revision)
+        .unwrap_or(u64::MAX);
+    if current_rev != revision {
+        bail!("Settings changed before the check ran; check the saved configuration again");
+    }
+    let profile = engine
+        .config
+        .providers
+        .iter()
+        .find_map(|p| match p {
+            crate::config::Provider::Custom {
+                id: pid, profile, ..
+            } if pid == id => Some((**profile).clone()),
+            _ => None,
+        })
+        .context("Saved custom engine profile was not found")?;
+    let mut os = crate::custom_engine::WindowsEngineOs;
+    let report = crate::custom_engine::check_profile(&mut os, id, revision, &profile);
+    if let Ok(mut shared) = state.lock() {
+        // Never overwrite newer settings with a stale check result.
+        if shared.settings_revision == revision {
+            shared.custom_checks.insert(id.to_string(), report);
+            shared.revision += 1;
+        }
+    }
+    Ok(())
+}
+/// Scoped live pause-and-restore test for one saved, enabled custom engine ID.
+fn verify_custom_engine(
+    engine: &mut Engine<OptionalBackend>,
+    id: &str,
+    revision: u64,
+    games: &[Game],
+    state: &SharedState,
+    detection: Option<&BackgroundDetection>,
+) -> Result<()> {
+    if !engine.config.advanced_settings_visible {
+        bail!("Advanced settings is hidden; stale test command refused");
+    }
+    let (ready, current_rev) = state
+        .lock()
+        .map(|s| {
+            (
+                s.discovery_ready && s.discovery_errors.is_empty(),
+                s.settings_revision,
+            )
+        })
+        .unwrap_or((false, u64::MAX));
+    if current_rev != revision {
+        bail!("Settings changed; review and save the profile before testing");
+    }
+    let guard_games = recovery_games(engine, games);
+    let mut guard = recovery_scanner(&engine.config)?;
+    let config = engine.config.clone();
+    let report = engine.verify_custom_engine(id, &mut || {
+        !ready
+            || action_evidence(detection, &mut guard, &config, &guard_games, ready)
+                .is_none_or(|evidence| evidence.gaming())
+    });
+    if let Ok(mut shared) = state.lock() {
+        shared.verifying = false;
+        shared.pending = engine.pending();
+        shared.provider_statuses = engine.provider_statuses.clone();
+        shared
+            .custom_verify_reports
+            .insert(id.to_string(), (revision, report.clone()));
+        shared.message = report.summary.clone();
+        shared.revision += 1;
+    }
+    Ok(())
+}
 pub fn remove_custom(config: &Config, path: &str, name: &str) -> Result<Config> {
     let index = config
         .extra_games
@@ -385,6 +484,8 @@ fn apply_tracked(
         | Action::Disable => "Settings saved.".into(),
         Action::Resume => "Manual hold released; normal recovery guards and delay apply.".into(),
         Action::Doctor => "Read-only diagnostics finished; see Advanced provider details.".into(),
+        Action::CheckCustomEngine { .. } => "Custom engine configuration check finished.".into(),
+        Action::VerifyCustomEngine { .. } => "Custom engine live test finished.".into(),
         Action::PauseForGame { .. } => "Pausing AI for this game.".into(),
         _ => "Command completed.".into(),
     };
@@ -392,8 +493,12 @@ fn apply_tracked(
         action,
         Action::ConfirmedRestore { .. } | Action::RetryGameplayRestore
     );
-    let verify = matches!(action, Action::Verify);
+    let verify = matches!(action, Action::Verify | Action::VerifyCustomEngine { .. });
     let doctor = matches!(action, Action::Doctor);
+    let check_custom_id = match &action {
+        Action::CheckCustomEngine { id, .. } => Some(id.clone()),
+        _ => None,
+    };
     if let Ok(mut shared) = state.lock() {
         shared.settings_error.clear();
         shared
@@ -406,6 +511,9 @@ fn apply_tracked(
     if let Ok(mut shared) = state.lock() {
         if doctor {
             shared.doctor_pending = false;
+        }
+        if let Some(ref cid) = check_custom_id {
+            shared.custom_check_pending.remove(cid);
         }
         if settings {
             shared.commands.settings_pending = false;

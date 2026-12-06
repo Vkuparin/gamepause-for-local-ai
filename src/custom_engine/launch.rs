@@ -43,8 +43,6 @@
 //! target handler (a helper must handle CTRL_BREAK itself; ignoring
 //! CTRL+C alone is insufficient).
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::Hasher;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -53,6 +51,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::process_session::native::file_identity;
+use crate::process_session::sha256_hex;
 
 /// Launcher file kinds GamePause replays directly. Anything else is
 /// refused; there is no implicit shell fallback for unknown extensions.
@@ -139,12 +138,15 @@ pub fn default_working_dir(launcher: &Path) -> Result<PathBuf> {
 }
 
 /// A configured working directory must be absolute, local, NUL-free and
-/// existing. Shell metacharacters are allowed here: the directory never
-/// becomes part of a parsed command line.
+/// an existing directory. Shell metacharacters are allowed here: the
+/// directory never becomes part of a parsed command line.
 pub fn check_working_dir(dir: &str) -> Result<()> {
     check_path(dir, false)?;
-    std::fs::metadata(dir)
+    let metadata = std::fs::metadata(dir)
         .with_context(|| format!("The working directory {dir} does not exist"))?;
+    if !metadata.is_dir() {
+        bail!("The working directory {dir} is not a directory");
+    }
     Ok(())
 }
 
@@ -250,12 +252,35 @@ pub struct FileFingerprint {
     pub size: u64,
     /// Last-write time as Unix seconds.
     pub modified: u64,
-    /// Bounded content hash for script kinds; None for executables.
-    pub content: Option<u64>,
+    /// Bounded SHA-256 hex content hash for script kinds; None for executables.
+    pub content: Option<String>,
     /// Volume serial plus file index; the same file across renames and
     /// replacements keeps this stable. Required: unreadable identity is
     /// a refusal, never a guess.
     pub identity: (u64, u64),
+}
+
+const MAX_HASH_BYTES: u64 = 1024 * 1024;
+
+impl FileFingerprint {
+    /// Whether two fingerprints represent the same unchanged file. Scripts up
+    /// to [`MAX_HASH_BYTES`] are verified by full-file SHA-256 content, byte
+    /// size, and NTFS file identity (so restoring the exact original script
+    /// content works even if the editor updates mtime); executables and scripts
+    /// above the hash cap also require matching modification time.
+    pub fn matches(&self, other: &Self) -> bool {
+        if self.size != other.size
+            || self.identity != other.identity
+            || self.content != other.content
+        {
+            return false;
+        }
+        if self.content.is_none() || self.size > MAX_HASH_BYTES {
+            self.modified == other.modified
+        } else {
+            true
+        }
+    }
 }
 
 /// Everything recovery needs to prove a launcher is still the exact file
@@ -269,6 +294,14 @@ pub struct LauncherEvidence {
     pub working_dir: PathBuf,
     /// The read-only fingerprint of the launcher file.
     pub fingerprint: FileFingerprint,
+}
+
+impl LauncherEvidence {
+    pub fn matches(&self, other: &Self) -> bool {
+        self.launcher == other.launcher
+            && self.working_dir == other.working_dir
+            && self.fingerprint.matches(&other.fingerprint)
+    }
 }
 
 /// Capture launcher evidence without starting anything: metadata, file
@@ -316,7 +349,7 @@ pub fn capture_evidence(plan: &LauncherPlan) -> Result<LauncherEvidence> {
 /// replayed silently.
 pub fn verify_evidence(stored: &LauncherEvidence, plan: &LauncherPlan) -> Result<()> {
     let current = capture_evidence(plan)?;
-    if &current != stored {
+    if !current.matches(stored) {
         bail!(
             "The launcher evidence changed since capture; replay is refused \
              until the change is resolved"
@@ -325,20 +358,16 @@ pub fn verify_evidence(stored: &LauncherEvidence, plan: &LauncherPlan) -> Result
     Ok(())
 }
 
-/// Bounded content hash: the first 1 MiB plus the total size, so an edit
-/// anywhere in the file changes the fingerprint. The hasher is std's
-/// deterministic DefaultHasher (fixed keys), matching existing usage in
-/// the tray; if a future toolchain ever changed its output, old evidence
-/// would merely refuse to verify, which is the safe direction.
-fn content_fingerprint(path: &Path, size: u64) -> Result<u64> {
-    let mut file = std::fs::File::open(path)
+/// Bounded SHA-256 content hash: the first 1 MiB (read to completion) plus
+/// the total file size in little-endian bytes, using Windows CNG SHA-256 so
+/// persisted evidence is cryptographic and stable across Rust toolchains.
+fn content_fingerprint(path: &Path, size: u64) -> Result<String> {
+    let file = std::fs::File::open(path)
         .with_context(|| format!("The script {} could not be read", path.display()))?;
-    let mut buffer = vec![0u8; 1024 * 1024];
-    let read = file
-        .read(&mut buffer)
+    let mut buffer = Vec::new();
+    file.take(MAX_HASH_BYTES)
+        .read_to_end(&mut buffer)
         .with_context(|| format!("The script {} could not be read", path.display()))?;
-    let mut hasher = DefaultHasher::new();
-    hasher.write(&buffer[..read]);
-    hasher.write(&size.to_le_bytes());
-    Ok(hasher.finish())
+    buffer.extend_from_slice(&size.to_le_bytes());
+    sha256_hex(&buffer)
 }

@@ -48,7 +48,24 @@ impl Claims {
     }
     pub fn claim_ollama_desktop(&mut self, owner: &str, endpoints: &[&str]) -> Result<()> {
         let namespace = self.namespace.clone();
-        self.claim_set(&namespace, owner, Kind::Ollama, endpoints, true)
+        self.claim_set(&namespace, owner, Kind::Ollama, endpoints, &[], true)
+    }
+    /// Acquire both endpoint and executable-identity claims atomically in the
+    /// shared machine-global namespace. Used by Custom engines and legacy Process.
+    pub fn claim_targets(
+        &mut self,
+        owner: &str,
+        kind: Kind,
+        endpoints: &[&str],
+        exe_paths: &[&str],
+    ) -> Result<()> {
+        let namespace = self.namespace.clone();
+        self.claim_set(&namespace, owner, kind, endpoints, exe_paths, false)
+    }
+    /// Release claims held by every owner not in `keep_owners`.
+    pub fn release_except(&mut self, keep_owners: &BTreeSet<String>) {
+        self.held
+            .retain(|_, (owner, _)| keep_owners.contains(owner));
     }
     fn claim_in(
         &mut self,
@@ -57,7 +74,7 @@ impl Claims {
         kind: Kind,
         endpoints: &[&str],
     ) -> Result<()> {
-        self.claim_set(namespace, owner, kind, endpoints, false)
+        self.claim_set(namespace, owner, kind, endpoints, &[], false)
     }
     fn claim_set(
         &mut self,
@@ -65,10 +82,11 @@ impl Claims {
         owner: &str,
         kind: Kind,
         endpoints: &[&str],
+        exe_paths: &[&str],
         desktop: bool,
     ) -> Result<()> {
-        if owner.is_empty() || endpoints.is_empty() {
-            bail!("Provider control requires an identity and route");
+        if owner.is_empty() || (endpoints.is_empty() && exe_paths.is_empty()) {
+            bail!("Provider control requires an identity and at least one route or executable");
         }
         let mut keys = BTreeSet::new();
         if desktop {
@@ -76,6 +94,9 @@ impl Claims {
         }
         for endpoint in endpoints {
             keys.insert(format!("endpoint.{}", normalized_endpoint(endpoint)?));
+        }
+        for path in exe_paths {
+            keys.insert(exe_claim_key(path)?);
         }
         // lms CLI selects its service independently of the configured API port.
         if kind == Kind::LMStudio {
@@ -90,7 +111,8 @@ impl Claims {
             if let Some((existing, _)) = self.held.get(key) {
                 if existing != owner {
                     bail!(
-                        "Provider route is already owned by another configured provider; control refused"
+                        "Provider route or executable is already owned by another configured \
+                         provider; control refused"
                     );
                 }
             } else {
@@ -107,6 +129,22 @@ impl Claims {
             .retain(|key, (existing, _)| existing != owner || keys.contains(key));
         Ok(())
     }
+}
+
+/// Deterministic, bounded executable claim key. Uses the file's Windows
+/// volume serial + file index when the file is readable on disk so hardlinks,
+/// junctions and 8.3 aliases share one claim; otherwise hashes the canonical
+/// path with Windows CNG SHA-256.
+pub fn exe_claim_key(path: &str) -> Result<String> {
+    if path.trim().is_empty() {
+        bail!("Executable claim requires a non-empty path");
+    }
+    let material = match crate::process_session::native::file_identity(path) {
+        Ok(Some((volume, index))) => format!("id:{volume:016x}:{index:016x}"),
+        _ => format!("path:{}", crate::discovery::canonical(path)),
+    };
+    let digest = crate::process_session::sha256_hex(material.as_bytes())?;
+    Ok(format!("exe.{digest}"))
 }
 fn create_claim(name: &str) -> Result<OwnedHandle> {
     let name = crate::wide(name);
@@ -415,5 +453,92 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stdout)
         );
+    }
+    #[test]
+    fn executable_and_endpoint_claims_prevent_cross_provider_and_alias_collisions() {
+        let ns = namespace();
+        let mut first = Claims {
+            namespace: ns.clone(),
+            ..Claims::default()
+        };
+        let mut second = Claims {
+            namespace: ns,
+            ..Claims::default()
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "gamepause-claim-alias-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("basalt.exe");
+        let hardlink = dir.join("basalt-alias.exe");
+        std::fs::write(&exe, b"stand-in").unwrap();
+        std::fs::hard_link(&exe, &hardlink).unwrap();
+
+        // Custom claims exe + endpoint atomically.
+        first
+            .claim_targets(
+                "custom-1",
+                Kind::Custom,
+                &["127.0.0.1:8080"],
+                &[exe.to_str().unwrap()],
+            )
+            .unwrap();
+
+        // Hardlink alias to the same file collides across instances/providers (Custom vs Process).
+        assert!(
+            second
+                .claim_targets(
+                    "apps-main",
+                    Kind::Process,
+                    &[],
+                    &[hardlink.to_str().unwrap()]
+                )
+                .is_err()
+        );
+        // Same endpoint collides with built-in Ollama in the shared namespace.
+        assert!(
+            second
+                .claim("ollama-main", Kind::Ollama, &["localhost:8080"])
+                .is_err()
+        );
+
+        // Atomic failure rolls back newly acquired keys while retaining previous claims.
+        assert!(
+            second
+                .claim_targets(
+                    "custom-2",
+                    Kind::Custom,
+                    &["127.0.0.1:8081"],
+                    &[exe.to_str().unwrap()],
+                )
+                .is_err()
+        );
+        // 8081 was rolled back cleanly, so another owner can claim it.
+        second
+            .claim_targets(
+                "custom-3",
+                Kind::Custom,
+                &["127.0.0.1:8081"],
+                &[r"C:\AI\other\engine.exe"],
+            )
+            .unwrap();
+
+        // release_except preserves pending owners and drops non-pending ones.
+        let mut keep = BTreeSet::new();
+        keep.insert("custom-1".to_string());
+        first.release_except(&keep);
+        assert!(
+            second
+                .claim_targets("apps-main", Kind::Process, &[], &[exe.to_str().unwrap()])
+                .is_err()
+        );
+        first.release_except(&BTreeSet::new());
+        second
+            .claim_targets("apps-main", Kind::Process, &[], &[exe.to_str().unwrap()])
+            .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
