@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.7.1 - 2026-12-09
+
+- Fix GamePause getting stuck on Xbox game discovery when Windows AppX (`AppXSvc`) stalls or times out. Package discovery now reads installed AppX manifests directly from the registry instead of spawning PowerShell.
+
 ## 2.7.0 - 2026-12-07
 
 - Add custom local inference engine support under **Advanced > Custom engines**. Configure up to eight local servers launched by your own `.bat`, `.cmd`, `.ps1` or `.exe` launcher, identified by exact executable file identity and guarded by shared cross-process executable and endpoint claims.

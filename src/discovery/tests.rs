@@ -1,4 +1,7 @@
-use super::{launchers::gog_games, *};
+use super::{
+    launchers::{appx_games, gog_games},
+    *,
+};
 use std::fs;
 #[test]
 fn steam_metadata_refresh_finds_new_installation_without_restart() {
@@ -178,4 +181,73 @@ fn excessive_metadata_nesting_is_rejected_without_stack_exhaustion() {
             .to_string()
             .contains("nesting")
     );
+}
+#[test]
+fn appx_packages_match_game_manifests_and_skip_system_helpers() {
+    let root = std::env::temp_dir().join(format!("gamepause-appx-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let game_dir = root.join("FixtureGame");
+    let nongame_dir = root.join("FixtureNote");
+    let xbox_dir = root.join("XboxHelper");
+    let sys_dir = root.join("SystemApps").join("FixtureSys");
+    let missing_dir = root.join("MissingManifest");
+    for dir in [&game_dir, &nongame_dir, &xbox_dir, &sys_dir, &missing_dir] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(
+        game_dir.join("AppxManifest.xml"),
+        r#"<Package><Extensions><uap:Extension Category="windows.game" /></Extensions></Package>"#,
+    )
+    .unwrap();
+    fs::write(
+        nongame_dir.join("AppxManifest.xml"),
+        r#"<Package><Applications><Application Id="App" /></Applications></Package>"#,
+    )
+    .unwrap();
+    fs::write(
+        xbox_dir.join("AppxManifest.xml"),
+        r#"<Package><Properties><XboxLive /></Properties></Package>"#,
+    )
+    .unwrap();
+    fs::write(
+        sys_dir.join("AppxManifest.xml"),
+        r#"<Package><Properties><MicrosoftGame /></Properties></Package>"#,
+    )
+    .unwrap();
+    let games = appx_games(vec![
+        (
+            "Contoso.FixtureGame_1.0.0.0_x64__abc".into(),
+            game_dir.to_string_lossy().into_owned(),
+        ),
+        (
+            "Contoso.FixtureNote_1.0.0.0_x64__abc".into(),
+            nongame_dir.to_string_lossy().into_owned(),
+        ),
+        (
+            "Microsoft.XboxIdentityProvider_1.0.0.0_x64__abc".into(),
+            xbox_dir.to_string_lossy().into_owned(),
+        ),
+        (
+            "Microsoft.GamingServices_1.0.0.0_x64__abc".into(),
+            xbox_dir.to_string_lossy().into_owned(),
+        ),
+        (
+            "Contoso.SysGame_1.0.0.0_x64__abc".into(),
+            sys_dir.to_string_lossy().into_owned(),
+        ),
+        (
+            "Contoso.Missing_1.0.0.0_x64__abc".into(),
+            missing_dir.to_string_lossy().into_owned(),
+        ),
+    ]);
+    assert_eq!(
+        games,
+        vec![Game::new(
+            "Xbox",
+            "Contoso.FixtureGame",
+            "Contoso.FixtureGame",
+            &game_dir
+        )]
+    );
+    let _ = fs::remove_dir_all(&root);
 }

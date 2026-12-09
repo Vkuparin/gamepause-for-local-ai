@@ -5,15 +5,14 @@ use super::{
     Discovery, Game,
     metadata::{entries, parse_vdf, protobuf_fields, read_json, read_metadata, read_metadata_text},
     paths::{canonical, env_path, fixed_drives},
-    registry::{reg_children, reg_values},
+    registry::{reg_child_value, reg_children, reg_values},
 };
-use crate::{config::Config, lmstudio::run_command};
+use crate::config::Config;
 use anyhow::{Context, Result};
-use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    time::Duration,
+    sync::LazyLock,
 };
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 /// GOG registers each installed product under its product ID, written by
@@ -38,6 +37,35 @@ pub(super) fn gog_games(rows: Vec<(String, BTreeMap<String, String>)>) -> Vec<Ga
                 .or_else(|| Some(folder.file_name()?.to_str()?.to_owned()))
                 .unwrap_or_else(|| id.clone());
             Some(Game::new("GOG", &id, &name, folder))
+        })
+        .collect()
+}
+/// Installed AppX packages whose `AppxManifest.xml` declares game or Xbox Live
+/// capabilities. Reads the manifest files directly rather than querying
+/// `AppXSvc` through PowerShell, which can hang when Windows package
+/// deployment is busy or wedged.
+pub(super) fn appx_games(packages: Vec<(String, String)>) -> Vec<Game> {
+    static GAME_MANIFEST: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)windows\.game|XboxLive|MicrosoftGame")
+            .expect("constant appx game manifest pattern")
+    });
+    packages
+        .into_iter()
+        .filter_map(|(full_name, root)| {
+            let name = full_name.split('_').next().unwrap_or(&full_name);
+            let lower = name.to_lowercase();
+            if name.is_empty()
+                || root.is_empty()
+                || lower.starts_with("microsoft.xbox")
+                || ["microsoft.gamingservices", "microsoft.gamingapp"].contains(&lower.as_str())
+                || canonical(&root).contains("\\systemapps\\")
+            {
+                return None;
+            }
+            let manifest = read_metadata_text(Path::new(&root).join("AppxManifest.xml")).ok()?;
+            GAME_MANIFEST
+                .is_match(&manifest)
+                .then(|| Game::new("Xbox", name, name, root))
         })
         .collect()
 }
@@ -345,30 +373,11 @@ impl Discovery {
                     .package_at
                     .is_none_or(|n| now - n >= XBOX_REFRESH_SECONDS))
         {
-            let script = r#"$ErrorActionPreference='Stop'; $items=@(Get-AppxPackage | ForEach-Object {$p=$_; try {$m=Get-AppxPackageManifest -Package $p.PackageFullName; if ($m.OuterXml -match '(?i)windows\.game|XboxLive|MicrosoftGame') {[pscustomobject]@{name=$p.Name; path=$p.InstallLocation}}} catch {}}); ConvertTo-Json -InputObject $items -Compress"#;
-            let bytes = run_command(
-                "powershell.exe",
-                &["-NoProfile", "-NonInteractive", "-Command", script],
-                Duration::from_secs(30),
-            )?;
-            let v: Value = serde_json::from_slice(&bytes)?;
-            let rows = v.as_array().context("Invalid Xbox package inventory")?;
-            self.packages = rows
-                .iter()
-                .filter_map(|r| {
-                    let name = r["name"].as_str()?;
-                    let path = r["path"].as_str()?;
-                    let lower = name.to_lowercase();
-                    if lower.starts_with("microsoft.xbox")
-                        || ["microsoft.gamingservices", "microsoft.gamingapp"]
-                            .contains(&lower.as_str())
-                        || canonical(path).contains("\\systemapps\\")
-                    {
-                        return None;
-                    }
-                    Some(Game::new("Xbox", name, name, path))
-                })
-                .collect();
+            self.packages = appx_games(reg_child_value(
+                HKEY_CURRENT_USER as usize,
+                r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
+                "PackageRootFolder",
+            ));
             self.package_at = Some(now);
         }
         games.extend(self.packages.clone());

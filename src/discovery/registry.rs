@@ -39,3 +39,17 @@ pub(super) fn reg_children(hive: usize, path: &str) -> Vec<(String, BTreeMap<Str
         })
         .collect()
 }
+pub(super) fn reg_child_value(hive: usize, path: &str, value_name: &str) -> Vec<(String, String)> {
+    let Ok(parent) = RegKey::predef(hive as _).open_subkey_with_flags(path, KEY_READ) else {
+        return vec![];
+    };
+    parent
+        .enum_keys()
+        .filter_map(Result::ok)
+        .filter_map(|name| {
+            let child = parent.open_subkey_with_flags(&name, KEY_READ).ok()?;
+            let value = child.get_value::<String, _>(value_name).ok()?;
+            Some((name, value))
+        })
+        .collect()
+}
