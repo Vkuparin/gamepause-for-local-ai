@@ -580,7 +580,9 @@ impl Config {
             {
                 if *enabled {
                     profile.validate_enabled()?;
-                    if !enabled_targets.insert(crate::discovery::canonical(&profile.target_exe)) {
+                    if !profile.holds_through_api()
+                        && !enabled_targets.insert(crate::discovery::canonical(&profile.target_exe))
+                    {
                         bail!(
                             "Each enabled custom engine and Other AI app must use a distinct engine executable"
                         );

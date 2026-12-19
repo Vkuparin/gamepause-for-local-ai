@@ -125,6 +125,13 @@ pub fn doctor(config: &Config, folder: &Path) -> Value {
                         "executable":crate::process_session::file_name(&app.path),
                         "relaunch":app.relaunch})).collect::<Vec<_>>(),
                     "detail":"Untested with the real tools. Stops the chosen executables and relaunches them with the recorded command line and folder; environment variables and in-flight work are not preserved."}),
+                Provider::Custom { profile, .. } if profile.holds_through_api() => json!({
+                    "name": profile.name,
+                    "preset": profile.preset,
+                    "control": "basalt_api",
+                    "has_api_key": profile.endpoint.as_ref()
+                        .is_some_and(|endpoint| endpoint.sealed_bearer.is_some()),
+                    "detail": "Held and released through the running server's own HTTP API. The process is never stopped or started."}),
                 Provider::Custom { profile, .. } => json!({
                     "name": profile.name,
                     "preset": profile.preset,

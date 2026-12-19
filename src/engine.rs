@@ -94,6 +94,11 @@ pub struct Engine<B: Backend> {
     hermes_runtime: crate::provider_runtime::HermesRuntime,
     custom_runtime: crate::provider_runtime::CustomRuntime,
     claims: crate::ownership::SharedClaims,
+    /// Pauses requested by other programs; in memory until the app opens the
+    /// saved ones.
+    holds: std::sync::Arc<crate::shared_hold::Registry>,
+    /// The newest of those this engine has acted on.
+    hold_generation: u64,
     provider_now: Duration,
     progress: Option<Box<dyn FnMut(Activity) + Send>>,
     quiet_since: Option<f64>,
@@ -164,6 +169,8 @@ impl<B: Backend> Engine<B> {
             hermes_runtime: Default::default(),
             custom_runtime,
             claims,
+            holds: Default::default(),
+            hold_generation: 0,
             provider_now: Duration::ZERO,
             progress: None,
             quiet_since: None,
@@ -206,6 +213,7 @@ impl<B: Backend> Engine<B> {
                         crate::recovery::Payload::Process(s) => s.pause_complete,
                         crate::recovery::Payload::Hermes(s) => s.pause_complete,
                         crate::recovery::Payload::Custom(s) => s.pause_complete,
+                        crate::recovery::Payload::Basalt(s) => s.pause_complete,
                     },
                     restore_complete: entry.restore_complete,
                 })
@@ -251,6 +259,7 @@ impl<B: Backend> Engine<B> {
                         crate::recovery::Payload::Process(snapshot) => snapshot.pause_complete,
                         crate::recovery::Payload::Hermes(snapshot) => snapshot.pause_complete,
                         crate::recovery::Payload::Custom(snapshot) => snapshot.pause_complete,
+                        crate::recovery::Payload::Basalt(snapshot) => snapshot.pause_complete,
                     })
                 },
             )
@@ -293,6 +302,19 @@ impl<B: Backend> Engine<B> {
                     bail!(
                         "Hermes recovery is pending; finish recovery before changing its configuration"
                     );
+                }
+                if let (
+                    Some(crate::config::Provider::Custom { profile: old, .. }),
+                    Some(crate::config::Provider::Custom {
+                        enabled: true,
+                        profile: new,
+                        ..
+                    }),
+                ) = (original, replacement)
+                    && old.same_hold(new)
+                {
+                    // A rotated API key must not strand the hold it releases.
+                    continue;
                 }
                 if entry.binding.kind == crate::provider::Kind::Custom {
                     let name = original
@@ -394,6 +416,16 @@ impl<B: Backend> Engine<B> {
         self.lm_missing = self.config.lm_enabled() && !owed && !self.backend.installed();
         self.lm_idle = self.config.lm_enabled() && !owed && self.lm_closed;
     }
+    /// An API-held server was already paused by another controller, so this
+    /// session neither paused it nor will wake it.
+    fn held_elsewhere(&self) -> bool {
+        self.recovery.as_ref().is_some_and(|journal| {
+            journal.providers.iter().any(|entry| {
+                matches!(&entry.payload, crate::recovery::Payload::Basalt(snapshot)
+                    if snapshot.stage == crate::custom_engine::HoldStage::Foreign)
+            })
+        })
+    }
     /// The session's journal holds no model and no stopped service: every
     /// provider was absent or had nothing loaded.
     fn nothing_held(&self) -> bool {
@@ -406,10 +438,23 @@ impl<B: Backend> Engine<B> {
                 crate::recovery::Payload::Process(snapshot) => snapshot.units() == 0,
                 crate::recovery::Payload::Hermes(snapshot) => !snapshot.held(),
                 crate::recovery::Payload::Custom(snapshot) => !snapshot.held(),
+                crate::recovery::Payload::Basalt(snapshot) => !snapshot.applied(),
             })
         })
     }
     fn paused_message(&self) -> String {
+        if self.held_elsewhere() {
+            return "Another controller already holds Basalt; GamePause leaves it alone".into();
+        }
+        if !self.manual_pause
+            && let Some(names) = self.holds.names()
+        {
+            return if self.nothing_held() {
+                format!("No AI models were loaded; held for {names}")
+            } else {
+                format!("AI paused for {names}; it returns when the hold ends")
+            };
+        }
         match (self.manual_pause, self.nothing_held()) {
             (true, true) => "No AI models were loaded; Resume AI releases the hold".into(),
             (true, false) => "AI paused by you; choose Resume AI to release the hold".into(),
@@ -434,7 +479,7 @@ impl<B: Backend> Engine<B> {
                 crate::recovery::Payload::Ollama(snapshot) => ollama |= snapshot.units() > 0,
                 crate::recovery::Payload::Process(_) => (),
                 crate::recovery::Payload::Hermes(_) => (),
-                crate::recovery::Payload::Custom(_) => (),
+                crate::recovery::Payload::Custom(_) | crate::recovery::Payload::Basalt(_) => (),
             }
         }
         let lm = if lm { self.backend.captured_bytes() } else { 0 };
@@ -465,8 +510,93 @@ impl<B: Backend> Engine<B> {
                 })
             })
     }
+    /// Take part in the shared hold interface.
+    pub fn use_holds(&mut self, holds: std::sync::Arc<crate::shared_hold::Registry>) {
+        self.holds = holds;
+    }
+    pub fn holds(&self) -> &crate::shared_hold::Registry {
+        &self.holds
+    }
+    /// AI stays paused without a game: by the user or for another program.
+    pub fn paused_by_hand(&self) -> bool {
+        self.manual_pause || self.holds.active()
+    }
+    /// The user wants AI back, which ends every other program's hold.
+    pub fn release_holds(&mut self) {
+        self.hold_generation = self.holds.clear();
+    }
+    /// A program that asks for a pause ends a gameplay resume, exactly as the
+    /// Pause AI command does.
+    fn notice_holds(&mut self) {
+        self.holds.prune();
+        let generation = self.holds.generation();
+        if generation != self.hold_generation {
+            self.hold_generation = generation;
+            if self.holds.active() {
+                self.gameplay.revoke();
+                self.retry_providers();
+                self.retry_at = 0.;
+            }
+        }
+    }
+    /// Tell other programs what this tick verified.
+    pub fn publish_holds(&self, gaming: bool) {
+        let control = self.control_config();
+        let enabled = self.config.any_provider_enabled();
+        let managing = self.config.mode == "active" && !self.disabled && enabled;
+        // Nothing to pause: the only enabled app is not running or installed.
+        let nothing_running = self.activity == Activity::Watching
+            && self.holds.active()
+            && !control.any_provider_enabled()
+            && !self.pending();
+        let paused = nothing_running
+            || (matches!(
+                self.activity,
+                Activity::Paused | Activity::ManualHold | Activity::Countdown
+            ) && self.pause_verified()
+                && !self.held_elsewhere());
+        self.holds.publish(
+            self.activity,
+            crate::shared_hold::View {
+                managing,
+                mode: self.config.mode.clone(),
+                paused,
+                game: gaming,
+                manual: self.manual_pause,
+                engines: self
+                    .config
+                    .providers
+                    .iter()
+                    .filter(|provider| provider.enabled())
+                    .map(|provider| crate::shared_hold::EngineView {
+                        id: provider.id().into(),
+                        kind: provider.kind(),
+                        name: provider.display_name().into(),
+                        endpoint: match provider {
+                            crate::config::Provider::LMStudio { .. }
+                            | crate::config::Provider::Ollama { .. } => {
+                                Some(provider.endpoint().into())
+                            }
+                            crate::config::Provider::Custom { profile, .. } => profile
+                                .endpoint
+                                .as_ref()
+                                .map(|endpoint| endpoint.address.clone()),
+                            _ => None,
+                        },
+                        state: self
+                            .provider_statuses
+                            .iter()
+                            .find(|report| report.id == provider.id())
+                            .map_or(crate::coordinator::State::Uncaptured, |report| report.state),
+                    })
+                    .collect(),
+                generation: self.hold_generation,
+            },
+        );
+    }
     fn set_activity(&mut self, activity: Activity) {
         self.activity = activity;
+        self.holds.progress(activity);
         if activity.busy() {
             self.message = activity.progress_message().into();
         }
@@ -587,6 +717,7 @@ impl<B: Backend> Engine<B> {
                     crate::recovery::Payload::Custom(snapshot) => {
                         snapshot.pause_complete = false;
                     }
+                    crate::recovery::Payload::Basalt(snapshot) => snapshot.begin(),
                 }
             }
             journal.validate()?;
@@ -608,6 +739,12 @@ impl<B: Backend> Engine<B> {
         self.retry_at = 0.;
         self.resume_pending = false;
         Ok(())
+    }
+    /// Protection gaps found since the last call, for the worker log.
+    pub fn take_events(&mut self) -> Vec<String> {
+        let mut events = self.custom_runtime.take_events();
+        events.extend(self.holds.take_events());
+        events
     }
     pub fn request_manual_pause(&mut self) {
         self.retry_providers();
@@ -649,6 +786,8 @@ impl<B: Backend> Engine<B> {
             self.provider_now = Duration::from_secs_f64(now);
         }
         self.refresh_installed();
+        self.notice_holds();
+        let held = self.paused_by_hand();
         if !self.control_config().any_provider_enabled() && !self.pending() {
             self.set_activity(Activity::Watching);
             self.message = if self.lm_missing {
@@ -675,7 +814,7 @@ impl<B: Backend> Engine<B> {
             .into();
             return;
         }
-        if !self.config.automation_enabled && !self.manual_pause {
+        if !self.config.automation_enabled && !held {
             if !self.pending() {
                 self.set_activity(Activity::Watching);
                 self.message = "Automatic pausing is off".into();
@@ -689,11 +828,15 @@ impl<B: Backend> Engine<B> {
                 return;
             }
         }
-        if gaming || self.manual_pause {
+        if gaming || held {
             self.resume_grace = false;
             self.quiet_since = None;
-            if self.provider_work_ready(Intent::Pause, now) || self.pause_verified() {
-                let result = self.pause_guarded(&mut || false);
+            let watched = self.watch_holds();
+            if watched.is_err()
+                || self.provider_work_ready(Intent::Pause, now)
+                || self.pause_verified()
+            {
+                let result = watched.and_then(|()| self.pause_guarded(&mut || false));
                 self.attempt(result, now);
             }
         } else if self.pending() {
@@ -759,6 +902,7 @@ impl<B: Backend> Engine<B> {
         explicit: bool,
     ) -> Result<()> {
         if explicit {
+            self.release_holds();
             self.retry_providers();
         }
         let mut policy = std::mem::take(&mut self.gameplay);
@@ -800,6 +944,7 @@ impl<B: Backend> Engine<B> {
         if self.config.mode != "active" || self.disabled {
             self.gameplay.revoke();
         }
+        self.notice_holds();
         self.gameplay.reconcile(evidence.as_ref());
         let Some(evidence) = evidence.filter(|e| e.reliable()) else {
             self.quiet_since = None;
@@ -862,13 +1007,18 @@ impl<B: Backend> Engine<B> {
             }
             Err(e) => {
                 let busy = e.downcast_ref::<crate::provider::InferenceBusy>().is_some();
+                let draining = e
+                    .downcast_ref::<crate::provider::Draining>()
+                    .map(|draining| draining.0.clone());
                 self.set_activity(if busy {
                     Activity::WaitingForInference
                 } else {
                     Activity::PartialFailure
                 });
-                self.last_error = format!("{e:#}");
-                self.message = if busy {
+                self.last_error = draining.clone().unwrap_or_else(|| format!("{e:#}"));
+                self.message = if let Some(draining) = draining {
+                    draining
+                } else if busy {
                     format!(
                         "{}: waiting for active inference to finish; AI has not been paused",
                         self.provider_names()
@@ -897,7 +1047,7 @@ impl<B: Backend> Engine<B> {
             bail!("No AI provider is enabled; no pause was started");
         }
         if self.pause_verified() && self.activity != Activity::Recovery {
-            self.set_activity(if self.manual_pause {
+            self.set_activity(if self.paused_by_hand() {
                 Activity::ManualHold
             } else {
                 Activity::Paused
@@ -914,7 +1064,7 @@ impl<B: Backend> Engine<B> {
         if !self.nothing_held() {
             self.pause_completions += 1;
         }
-        self.set_activity(if self.manual_pause {
+        self.set_activity(if self.paused_by_hand() {
             Activity::ManualHold
         } else {
             Activity::Paused
@@ -931,6 +1081,9 @@ impl<B: Backend> Engine<B> {
         cancelled: &mut dyn FnMut() -> bool,
         compare: bool,
     ) -> Result<()> {
+        // A program may ask for the GPU at any point of a restore.
+        let holds = self.holds.clone();
+        let cancelled = &mut || holds.active() || cancelled();
         if self.resume_pending || self.power_interrupted() {
             bail!("Power state changed; restore held until fresh resume reconciliation");
         }
@@ -954,7 +1107,11 @@ impl<B: Backend> Engine<B> {
                 progress.revoke_replacement();
             }
             self.set_activity(Activity::Recovery);
-            self.message = "Game restarted; restoration deferred".into();
+            self.message = if holds.active() {
+                "Another program asked for a pause; restoration deferred".into()
+            } else {
+                "Game restarted; restoration deferred".into()
+            };
             return Ok(());
         }
         self.set_activity(Activity::Restoring);
@@ -968,7 +1125,11 @@ impl<B: Backend> Engine<B> {
                     "Power state changed; restoration held and saved recovery retained.".into();
             } else {
                 self.set_activity(Activity::Recovery);
-                self.message = "Game restarted; restoration interrupted".into();
+                self.message = if holds.active() {
+                    "Another program asked for a pause; restoration interrupted".into()
+                } else {
+                    "Game restarted; restoration interrupted".into()
+                };
             }
             return Ok(());
         }

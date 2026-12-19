@@ -18,16 +18,21 @@ pub enum Preset {
 
 /// The user's own launcher. The working directory defaults to the launcher's
 /// parent when omitted.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Launcher {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<String>,
 }
+impl Launcher {
+    fn unset(&self) -> bool {
+        *self == Self::default()
+    }
+}
 
-/// How GamePause stops the captured instance. Both choices are explicit;
-/// there is no implicit fallback from one to the other.
+/// How GamePause frees the GPU. Every choice is explicit; there is no
+/// implicit fallback from one to another.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StopMethod {
@@ -39,6 +44,10 @@ pub enum StopMethod {
     },
     /// TerminateProcess on the verified exact target; may interrupt work.
     Terminate,
+    /// Basalt 0.10 or later holds and releases the GPU through its own HTTP
+    /// API. The server process keeps running: nothing is stopped, launched
+    /// or relaunched, and an API failure never turns into a process stop.
+    BasaltApi,
 }
 
 /// Local API endpoint. The bearer token is only stored as a DPAPI-sealed
@@ -111,7 +120,11 @@ pub struct CustomProfile {
     #[serde(default)]
     pub preset: Preset,
     /// Absolute path of the actual GPU engine executable, not a launcher.
+    /// Required for the process methods, unused by `BasaltApi`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub target_exe: String,
+    /// Required for the process methods, unused by `BasaltApi`.
+    #[serde(default, skip_serializing_if = "Launcher::unset")]
     pub launcher: Launcher,
     /// The chosen stop method. Templates start unchosen; saving requires an
     /// explicit selection.
@@ -201,12 +214,36 @@ const FORBIDDEN_HELPER_NAMES: &[&str] = &[
 ];
 
 impl CustomProfile {
+    /// The engine is held through its own API; no process is ever touched.
+    pub fn holds_through_api(&self) -> bool {
+        self.stop == Some(StopMethod::BasaltApi)
+    }
+
+    /// Both profiles hold the same server through its API; only the name, key
+    /// or timeouts may differ.
+    pub fn same_hold(&self, other: &Self) -> bool {
+        let address = |profile: &Self| {
+            profile
+                .endpoint
+                .as_ref()
+                .and_then(|endpoint| crate::config::normalized_endpoint(&endpoint.address).ok())
+        };
+        self.holds_through_api()
+            && other.holds_through_api()
+            && address(self).is_some()
+            && address(self) == address(other)
+    }
+
     /// Structural rules for a profile saved in settings. File existence is
     /// deliberately not checked: a removable or relocated drive must not
     /// invalidate the whole configuration. Capture refuses unavailable
     /// paths at run time.
     pub fn validate(&self) -> Result<()> {
         validate_name(&self.name)?;
+        self.validate_timeouts()?;
+        if self.holds_through_api() {
+            return self.validate_api_hold();
+        }
         validate_local_path(&self.target_exe, "Engine program", Some(&[".exe"]))?;
         if forbidden_name(&self.target_exe, FORBIDDEN_TARGET_NAMES) {
             bail!(
@@ -240,7 +277,7 @@ impl CustomProfile {
                     validate_local_path(dir, "Stop working directory", None)?;
                 }
             }
-            Some(StopMethod::Terminate) => {}
+            Some(StopMethod::Terminate | StopMethod::BasaltApi) => {}
             None => bail!("Choose a stop method before saving"),
         }
         if let Some(endpoint) = &self.endpoint {
@@ -271,6 +308,31 @@ impl CustomProfile {
             }
             None => {}
         }
+        Ok(())
+    }
+
+    /// An API hold needs a local address and a sealed key, and nothing that
+    /// describes a process: those fields would silently do nothing.
+    fn validate_api_hold(&self) -> Result<()> {
+        let Some(endpoint) = &self.endpoint else {
+            bail!("Enter the address Basalt listens on, such as 127.0.0.1:8080");
+        };
+        validate_endpoint(endpoint)?;
+        if endpoint.sealed_bearer.is_none() {
+            bail!("Enter the API key Basalt was started with");
+        }
+        if !self.target_exe.is_empty()
+            || !self.launcher.unset()
+            || self.stop_descendants
+            || self.busy.is_some()
+            || self.ready.is_some()
+        {
+            bail!("An API hold does not use an engine program, scripts or probes; remove them");
+        }
+        Ok(())
+    }
+
+    fn validate_timeouts(&self) -> Result<()> {
         if !STARTUP_TIMEOUT_RANGE.contains(&self.startup_timeout_secs) {
             bail!("Startup timeout must be between 10 and 900 seconds");
         }
@@ -285,6 +347,9 @@ impl CustomProfile {
     /// explicit unmonitored interruption must be configured.
     pub fn validate_enabled(&self) -> Result<()> {
         self.validate()?;
+        if self.holds_through_api() {
+            return Ok(());
+        }
         if !self.accept_launcher_model_state {
             bail!("Confirm that restarting with your launcher may change model state");
         }

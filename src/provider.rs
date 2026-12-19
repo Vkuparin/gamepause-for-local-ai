@@ -12,6 +12,22 @@ impl std::fmt::Display for InferenceBusy {
 }
 impl std::error::Error for InferenceBusy {}
 
+/// What a deferred pause is waiting for, attached as context to
+/// [`InferenceBusy`] by adapters that know more than "busy".
+#[derive(Debug)]
+pub struct Draining(pub String);
+impl Draining {
+    pub fn error(detail: String) -> anyhow::Error {
+        anyhow::Error::from(InferenceBusy).context(Self(detail))
+    }
+}
+impl std::fmt::Display for Draining {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+impl std::error::Error for Draining {}
+
 /// A conflict that needs an explicit retry after the user resolves it.
 /// Process-local scheduling only; original recovery evidence is untouched.
 #[derive(Debug)]

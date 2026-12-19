@@ -9,6 +9,7 @@ use std::time::{Instant, SystemTime};
 
 use serde::Serialize;
 
+use super::basalt_api::{Client, Fault, MINIMUM_VERSION};
 use super::config::{CustomProfile, Preset, StopMethod};
 use super::probe::{BusyObservation, Probe, ReadyObservation};
 use super::target::{EngineOs, Observation, pid_in_tree};
@@ -103,6 +104,112 @@ impl DiagnosticSummaryDto {
     }
 }
 
+/// The read-only check for an engine held through its own API: one request to
+/// `/v1/status`, sent only while a single process listens on the address.
+fn check_api_hold<O: EngineOs>(
+    os: &mut O,
+    provider_id: &str,
+    config_revision: u64,
+    profile: &CustomProfile,
+    started: Instant,
+    observed_at: u64,
+) -> CheckReport {
+    let answer = Client::new(profile)
+        .map_err(|_| Fault::NotListening)
+        .and_then(
+            |client| match os.listener_owners(client.port()).as_deref() {
+                Ok([_]) => client.status(),
+                Ok([]) => Err(Fault::NotListening),
+                _ => Err(Fault::Listener),
+            },
+        );
+    let mut report = CheckReport {
+        provider_id: provider_id.into(),
+        config_revision,
+        preset: profile.preset,
+        observed_at,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        ok: false,
+        target_state: "unknown".into(),
+        launcher_ok: true,
+        stop_ok: true,
+        listener_state: "matched".into(),
+        busy_state: "skipped".into(),
+        busy_http_status: None,
+        ready_state: "skipped".into(),
+        ready_http_status: None,
+        error_category: None,
+        summary: String::new(),
+    };
+    match answer {
+        Ok(status) => {
+            report.target_state = "running".into();
+            report.ready_http_status = Some(200);
+            report.ready_state = if status.residency.loaded {
+                "ready"
+            } else {
+                "not_ready"
+            }
+            .into();
+            report.busy_state = match (status.running, status.queued) {
+                (Some(0), Some(0)) => "idle",
+                (Some(_), Some(_)) => "busy",
+                _ => "unknown",
+            }
+            .into();
+            match status.engine {
+                Some(version) if version >= MINIMUM_VERSION => {
+                    report.ok = true;
+                    report.summary = format!("Basalt {version} answered and accepted the key.");
+                    if status.residency.paused {
+                        report.summary.push_str(
+                            " It is already paused by another controller, so GamePause would leave it alone.",
+                        );
+                    }
+                    report.summary.push_str(" Nothing was changed.");
+                }
+                other => {
+                    report.error_category = Some("version_refused".into());
+                    report.summary = format!(
+                        "{} API holds require version {MINIMUM_VERSION} or later.",
+                        other.map_or_else(
+                            || "Basalt did not report its version.".into(),
+                            |version| format!("Basalt {version} is too old."),
+                        )
+                    );
+                }
+            }
+        }
+        Err(Fault::NotListening) => {
+            report.ok = true;
+            report.target_state = "absent".into();
+            report.listener_state = "not_listening".into();
+            report.summary = "Not running; start it normally to test.".into();
+        }
+        Err(fault) => {
+            let (category, http) = match fault {
+                Fault::Listener => {
+                    report.listener_state = "conflict".into();
+                    ("listener_conflict", None)
+                }
+                Fault::Key => ("key_unreadable", None),
+                Fault::Refused(status) => ("auth_refused", Some(status)),
+                Fault::NoRoute => ("no_hold_api", Some(404)),
+                Fault::Http(status) => ("http_status", Some(status)),
+                Fault::Timeout => ("timeout", None),
+                Fault::Starting => ("starting", Some(200)),
+                Fault::Unexpected(_) => ("unexpected_answer", Some(200)),
+                Fault::Dropped | Fault::NotListening => ("unreachable", None),
+            };
+            report.error_category = Some(category.into());
+            report.ready_http_status = http;
+            report.summary = format!("{fault}.");
+        }
+    }
+    report.elapsed_ms = started.elapsed().as_millis() as u64;
+    report
+}
+
 /// Run a strictly read-only configuration check against one saved profile.
 /// Acquires no claims, starts/stops nothing, and writes no journal.
 pub fn check_profile<O: EngineOs>(
@@ -138,6 +245,17 @@ pub fn check_profile<O: EngineOs>(
         };
     }
 
+    if profile.holds_through_api() {
+        return check_api_hold(
+            os,
+            provider_id,
+            config_revision,
+            profile,
+            started,
+            observed_at,
+        );
+    }
+
     let launcher_ok = os
         .resolve_launcher(
             &profile.launcher.path,
@@ -149,7 +267,7 @@ pub fn check_profile<O: EngineOs>(
             os.resolve_launcher(path, working_dir.as_deref()).is_ok()
         }
         Some(StopMethod::Terminate) => true,
-        None => false,
+        Some(StopMethod::BasaltApi) | None => false,
     };
 
     let mut error_category: Option<String> = None;

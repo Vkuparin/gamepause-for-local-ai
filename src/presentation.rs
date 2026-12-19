@@ -73,6 +73,11 @@ pub fn status(s: &Shared) -> Status {
             "AI paused for gaming. Resume to load your model.",
             Look::Paused,
         ),
+        ManualHold if s.external_holds.is_some() => (
+            "AI PAUSED",
+            "Another program asked for the GPU. Resuming AI ends its hold.",
+            Look::Paused,
+        ),
         ManualHold => (
             "AI PAUSED",
             "You paused AI. Resume when you are ready.",
@@ -180,6 +185,9 @@ pub fn summarize(shared: &Shared) -> Summary {
         Activity::WaitingForInference => "waiting for inference to finish; pause is not complete.",
         Activity::Unloading => "unloading captured AI; pause is not complete.",
         Activity::Paused => "paused for gaming; captured-model unload verified.",
+        Activity::ManualHold if shared.external_holds.is_some() => {
+            "paused for another program; captured-model unload verified."
+        }
         Activity::ManualHold => "manually paused; captured-model unload verified.",
         Activity::Countdown => "waiting to restore captured AI.",
         Activity::Restoring => "restoring captured AI; completion is not yet verified.",
@@ -265,20 +273,29 @@ fn provider_lines(shared: &Shared, fallback: &str) -> String {
                     Kind::LMStudio => format!("{}: {fallback}", provider.kind().name()),
                     Kind::Ollama => "Ollama: AI state unknown until capture.".into(),
                     Kind::Process => "Other AI apps: left running until a game starts.".into(),
-                    Kind::Custom => format!("{}: {fallback}", provider.kind().name()),
+                    Kind::Custom => format!("{}: {fallback}", provider.display_name()),
                     Kind::Hermes if detected && !shared.hermes_running => {
                         "Hermes: local runtime is not running.".into()
                     }
                     Kind::Hermes => "Hermes: local runtime is ready to pause.".into(),
                 };
             };
+            let api_hold = matches!(provider, crate::config::Provider::Custom { profile, .. }
+                if profile.holds_through_api());
             let state = match report.state {
+                // Its note and error say what the server itself reported.
+                State::Paused if api_hold => "pause in effect; recovery retained.",
+                State::Restored if api_hold => "hold session finished.",
+                State::Deferred if api_hold => "waiting; pause is not complete.",
                 State::Uncaptured if report.pending => {
                     "saved recovery awaits reconciliation; AI state unverified."
                 }
                 State::Uncaptured => "not captured; AI state unknown.",
                 State::Pausing => "pausing captured AI; unload not yet verified.",
-                State::Paused if shared.activity == Activity::ManualHold => {
+                State::Paused
+                    if shared.activity == Activity::ManualHold
+                        && shared.external_holds.is_none() =>
+                {
                     "manually paused; captured-model unload verified."
                 }
                 State::Paused => "captured-model unload verified; recovery retained.",
@@ -294,7 +311,11 @@ fn provider_lines(shared: &Shared, fallback: &str) -> String {
             {
                 return format!("{}: not running; nothing to pause.", report.kind.name());
             }
-            let mut text = format!("{}: {state}", report.kind.name());
+            let name = match provider.kind() {
+                Kind::Custom => provider.display_name(),
+                kind => kind.name(),
+            };
+            let mut text = format!("{name}: {state}");
             if !report.error.is_empty() {
                 // One bounded native menu row per provider; full detail stays in worker status.
                 let mut error = report.error.chars();

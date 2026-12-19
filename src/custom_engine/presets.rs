@@ -4,7 +4,7 @@
 
 use super::config::{
     BusyProbe, CustomProfile, DEFAULT_STARTUP_TIMEOUT_SECS, DEFAULT_STOP_TIMEOUT_SECS, Endpoint,
-    Launcher, Preset, ReadyProbe,
+    Launcher, Preset, ReadyProbe, StopMethod,
 };
 
 /// What an "Add engine" entry starts from. Templates are classification
@@ -17,6 +17,11 @@ pub struct PresetTemplate {
     pub suggested_name: &'static str,
     /// Suggested local `host:port`, editable; `None` leaves the endpoint unset.
     pub suggested_address: Option<&'static str>,
+    /// The template holds the engine through its own API instead of stopping
+    /// its process.
+    pub api_hold: bool,
+    /// Button text in the "Add engine" flow.
+    pub label: &'static str,
 }
 
 impl PresetTemplate {
@@ -26,9 +31,22 @@ impl PresetTemplate {
             preset: Preset::Generic,
             suggested_name: "Custom engine",
             suggested_address: None,
+            api_hold: false,
+            label: "Add custom engine",
         }
     }
-    /// Experimental (force-only tree stop validated live on Windows Basalt
+    /// Recommended for Basalt 0.10 and later: the running server unloads and
+    /// holds itself through its HTTP API. The user adds the API key.
+    pub fn basalt_api() -> Self {
+        Self {
+            preset: Preset::Basalt,
+            suggested_name: "Basalt",
+            suggested_address: Some("127.0.0.1:8080"),
+            api_hold: true,
+            label: "Add Basalt 0.10+ (API hold, recommended)",
+        }
+    }
+    /// For Basalt versions without a usable hold API. Experimental (force-only tree stop validated live on Windows Basalt
     /// v0.7.0; see `docs/VALIDATION.md`): pre-populates only Basalt v0.7.0's
     /// live-observed read-only probes (`/v1/status` concurrency counts and
     /// `/health` HTTP 200), with no prefilled stop command, no force
@@ -38,18 +56,20 @@ impl PresetTemplate {
             preset: Preset::Basalt,
             suggested_name: "Basalt",
             suggested_address: Some("127.0.0.1:8080"),
+            api_hold: false,
+            label: "Add older Basalt (process stop)",
         }
     }
     /// Every template the UI offers. No defaults exist for future engines.
-    pub fn all() -> [Self; 2] {
-        [Self::generic(), Self::basalt()]
+    pub fn all() -> [Self; 3] {
+        [Self::generic(), Self::basalt_api(), Self::basalt()]
     }
     /// An incomplete, disabled draft for the editor. Saving it unchanged is
-    /// refused by `CustomProfile::validate`; the user must still choose an
-    /// engine program, startup script and stop method.
+    /// refused by `CustomProfile::validate`; the user must still add the API
+    /// key, or choose an engine program, startup script and stop method.
     pub fn draft_profile(&self) -> CustomProfile {
         let (busy, ready) = match self.preset {
-            Preset::Basalt => (
+            Preset::Basalt if !self.api_hold => (
                 Some(BusyProbe::JsonAllZero {
                     path: "/v1/status".into(),
                     fields: vec![
@@ -61,7 +81,7 @@ impl PresetTemplate {
                     path: "/health".into(),
                 }),
             ),
-            Preset::Generic => (None, None),
+            _ => (None, None),
         };
         CustomProfile {
             name: self.suggested_name.to_string(),
@@ -71,7 +91,7 @@ impl PresetTemplate {
                 path: String::new(),
                 working_dir: None,
             },
-            stop: None,
+            stop: self.api_hold.then_some(StopMethod::BasaltApi),
             stop_descendants: false,
             allow_unmonitored_interrupt: false,
             accept_launcher_model_state: false,

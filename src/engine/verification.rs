@@ -36,7 +36,7 @@ impl<B: Backend> Engine<B> {
             if self.config.mode != "active"
                 || !(test_lm || test_ollama || test_hermes)
                 || self.disabled
-                || self.manual_pause
+                || self.paused_by_hand()
                 || self.pending()
             {
                 bail!(
@@ -283,8 +283,12 @@ impl<B: Backend> Engine<B> {
         let mut steps = Vec::new();
         let mut phase = "guard";
         let mut process_only = false;
+        let mut api_hold = false;
         let result = (|| -> Result<()> {
-            if self.config.mode != "active" || self.disabled || self.manual_pause || self.pending()
+            if self.config.mode != "active"
+                || self.disabled
+                || self.paused_by_hand()
+                || self.pending()
             {
                 bail!(
                     "Custom engine test unavailable in observe/disabled/paused mode or while \
@@ -301,7 +305,8 @@ impl<B: Backend> Engine<B> {
                 bail!("Enable and save this custom engine before running a live test");
             }
             profile.validate_enabled()?;
-            process_only = profile.ready.is_none();
+            api_hold = profile.holds_through_api();
+            process_only = profile.ready.is_none() && !api_hold;
             if cancelled() {
                 bail!(
                     "Custom engine test unavailable while a game is running or detection is \
@@ -318,17 +323,25 @@ impl<B: Backend> Engine<B> {
                     crate::recovery::Payload::Custom(snap) => {
                         snap.stage == crate::custom_engine::Stage::Absent
                     }
+                    crate::recovery::Payload::Basalt(snap) => {
+                        snap.stage == crate::custom_engine::HoldStage::Absent
+                    }
                     _ => true,
                 })
             });
+            let foreign = self.held_elsewhere();
             steps.push(VerifyStep {
                 name: "custom-pause".into(),
-                ok: paused.is_ok() && !absent,
+                ok: paused.is_ok() && !absent && !foreign,
                 detail: match &paused {
                     Err(error) => format!("{error:#}"),
+                    Ok(()) if foreign => {
+                        "Another controller already holds this server; it was left alone".into()
+                    }
                     Ok(()) if absent => {
                         "Engine is not running; start it normally before running a live test".into()
                     }
+                    Ok(()) if api_hold => "Server reports paused with nothing loaded".into(),
                     Ok(()) => "Engine stopped and absence verified".into(),
                 },
             });
@@ -345,13 +358,15 @@ impl<B: Backend> Engine<B> {
                 });
                 steps.push(VerifyStep {
                     name: "custom-restore".into(),
-                    ok: restored.is_ok() && !absent,
+                    ok: restored.is_ok() && !absent && !foreign,
                     detail: match &restored {
                         Err(error) => format!("{error:#}"),
+                        Ok(()) if foreign => "Nothing was released".into(),
                         Ok(()) if absent => {
                             "Nothing was stopped or restarted because the engine was not running"
                                 .into()
                         }
+                        Ok(()) if api_hold => "Server accepts requests again".into(),
                         Ok(()) if process_only => {
                             "Launcher restarted and matching process verified (readiness probe \
                              not configured)"
@@ -367,6 +382,9 @@ impl<B: Backend> Engine<B> {
                 restored?;
                 if absent {
                     bail!("Engine was not running; start it normally to run a live test");
+                }
+                if foreign {
+                    bail!("Another controller holds this server; release it there first");
                 }
             } else {
                 paused?;

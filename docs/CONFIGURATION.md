@@ -28,7 +28,7 @@ The complete starting configuration is [config.example.json](../config.example.j
 | `excluded_executables` | `[]` | Additional executable names/globs (`*`, `?`), case-insensitive |
 | `excluded_paths` | `[]` | Directories to exclude from gaming detection |
 
-`GamePause.exe` accepts `--background` (start in the tray), `--data-dir DIRECTORY` and `--restore` (retry a pending restore once and report the result). `--active` and `--observe` override `mode` for that run without modifying config.
+`GamePause.exe` accepts `--background` (start in the tray), `--data-dir DIRECTORY` and `--restore` (retry a pending restore once and report the result). Scripts can use the [`--hold-*` switches](HOLD-INTERFACE.md#from-a-script). `--active` and `--observe` override `mode` for that run without modifying config.
 
 ## Provider entries
 
@@ -39,6 +39,8 @@ Hermes stores `home`, its data directory, and defaults enabled on fresh installs
 LM Studio stores `endpoint` (default `127.0.0.1:1234`), `lms_path` (empty for autodetection) and `stop_server_during_gaming` (default `true`) inside `connection`. Ollama stores `endpoint` (default `127.0.0.1:11434`) directly on its entry and is enabled by default. When nothing answers at that address, GamePause treats Ollama as not running and does nothing with it. Set `enabled` to `false` to turn it off; read the [restore subset and limits](USAGE.md#background-ai-applications). Version-3 settings, where Ollama was off by default, get the Ollama entry enabled once when they migrate to version 4; a `false` saved afterwards is kept. Ordinary unloading does not start Ollama or download models.
 
 The `process` entry lists other AI apps to stop for gaming in `apps`. Each app has a `name`, the full `path` of its `.exe` file and `relaunch` (`true` to start it again after gaming). Paths must be absolute and distinct, at most 32. With an empty list the entry does nothing. Only a process running from exactly that file is stopped, so a copy bundled inside another program is left alone.
+
+A `custom` entry holds one engine in `profile`; up to eight are allowed beside the four entries above. Set them up under **Advanced > Custom engines**, because the API key or bearer token must be encrypted for your Windows account. For Basalt 0.10 or later, `profile` has `name`, `preset` (`basalt`), `"stop": {"kind": "basalt_api"}`, `endpoint` with `address` and `sealed_bearer`, and `startup_timeout_secs`, which also limits how long a release may take (at least 120 seconds). Program, launcher and probe fields are refused in such a profile. While a hold is pending, its name, key and timeouts may change; its address may not.
 
 Ollama's optional `prevent_reload` field defaults to `false`. It enables native Desktop shutdown/restart for verified Windows Ollama Desktop 0.40.3 installations. It closes the UI as well as the managed server; requests arriving during shutdown may be canceled. Unsupported or ambiguous installations retain ordinary model unloading. It restarts only a Desktop captured running before the pause. See [the lifecycle limits](USAGE.md#background-ai-applications).
 

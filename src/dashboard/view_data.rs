@@ -263,7 +263,22 @@ pub(super) fn provider_status(s: &Shared) -> Vec<(String, &'static str, Tone)> {
         let note = report.map_or("", |r| r.note.as_str());
         let absent = note.contains("not running at capture");
         let process_only = note.contains("process-verified");
+        let api_hold = matches!(provider, crate::config::Provider::Custom { profile, .. }
+            if profile.holds_through_api());
         let (text, tone) = match (state, activity) {
+            (Some(State::Deferred), _) if api_hold => ("Draining", Tone::Busy),
+            (Some(State::Restoring), _) if api_hold => ("Releasing", Tone::Busy),
+            (Some(State::Paused | State::Restored), _) if api_hold => {
+                if note.contains("not running") {
+                    ("Not running", Tone::Neutral)
+                } else if note.contains("another controller") {
+                    ("Held by another controller", Tone::Neutral)
+                } else if state == Some(State::Paused) {
+                    ("Paused through its API", Tone::Success)
+                } else {
+                    ("Accepting requests", Tone::Success)
+                }
+            }
             (Some(State::Failed), _) => ("Recovery required", Tone::Error),
             (Some(State::Deferred), _) => ("Waiting for inference", Tone::Busy),
             (Some(State::Pausing), _) => ("Pausing", Tone::Busy),

@@ -418,6 +418,7 @@ pub enum ProviderWork {
     Process(crate::process_session::Work),
     Hermes(crate::hermes_session::Work),
     Custom(crate::custom_engine::Work),
+    Hold(crate::custom_engine::HoldWork),
 }
 
 struct SharedClaimBoundary {
@@ -431,7 +432,12 @@ impl crate::custom_engine::ClaimBoundary for SharedClaimBoundary {
     ) -> Result<()> {
         let endpoint = profile.endpoint.as_ref().map(|e| e.address.as_str());
         let endpoints: Vec<&str> = endpoint.into_iter().collect();
-        let exe_paths = [profile.target_exe.as_str()];
+        // An API hold controls an address, not an executable.
+        let exe_paths = if profile.holds_through_api() {
+            vec![]
+        } else {
+            vec![profile.target_exe.as_str()]
+        };
         let mut guard = self
             .claims
             .lock()
@@ -449,6 +455,9 @@ pub struct CustomRuntime {
         String,
         crate::custom_engine::Adapter<crate::custom_engine::WindowsEngineOs>,
     >,
+    /// Engines held through their own API. These adapters cannot reach any
+    /// process control.
+    holds: std::collections::BTreeMap<String, crate::custom_engine::HoldAdapter>,
     errors: std::collections::BTreeMap<String, String>,
     active: std::collections::BTreeSet<String>,
     claims: Option<crate::ownership::SharedClaims>,
@@ -459,6 +468,7 @@ impl CustomRuntime {
     }
     pub fn clear_except(&mut self, pending_ids: &std::collections::BTreeSet<String>) {
         self.adapters.retain(|id, _| pending_ids.contains(id));
+        self.holds.retain(|id, _| pending_ids.contains(id));
         self.errors.retain(|id, _| pending_ids.contains(id));
         self.active.retain(|id| pending_ids.contains(id));
     }
@@ -481,13 +491,34 @@ impl CustomRuntime {
                 continue;
             }
             self.active.insert(id.clone());
-            if !self.adapters.contains_key(id) {
+            if let Some(hold) = self.holds.get_mut(id) {
+                match hold.reconfigure(profile) {
+                    Ok(()) => self.errors.remove(id),
+                    Err(error) => self.errors.insert(id.clone(), format!("{error:#}")),
+                };
+            } else if !self.adapters.contains_key(id) {
                 let claims: Box<dyn crate::custom_engine::ClaimBoundary> = match &self.claims {
                     Some(shared) => Box::new(SharedClaimBoundary {
                         claims: shared.clone(),
                     }),
                     None => Box::new(crate::custom_engine::RefuseClaims),
                 };
+                if profile.holds_through_api() {
+                    match crate::custom_engine::HoldAdapter::new(
+                        crate::custom_engine::hold_binding(id),
+                        (**profile).clone(),
+                        claims,
+                    ) {
+                        Ok(hold) => {
+                            self.errors.remove(id);
+                            self.holds.insert(id.clone(), hold);
+                        }
+                        Err(error) => {
+                            self.errors.insert(id.clone(), format!("{error:#}"));
+                        }
+                    }
+                    continue;
+                }
                 let created = profile.validate_enabled().and_then(|()| {
                     crate::custom_engine::Adapter::new(
                         crate::custom_engine::WindowsEngineOs,
@@ -508,10 +539,7 @@ impl CustomRuntime {
             }
         }
     }
-    fn adapter(
-        &mut self,
-        id: &str,
-    ) -> Result<&mut crate::custom_engine::Adapter<crate::custom_engine::WindowsEngineOs>> {
+    fn usable(&self, id: &str) -> Result<()> {
         if !self.active.contains(id) {
             let reason =
                 self.errors.get(id).map(String::as_str).unwrap_or(
@@ -522,6 +550,39 @@ impl CustomRuntime {
         if let Some(error) = self.errors.get(id) {
             bail!("Custom engine control unavailable: {error}");
         }
+        Ok(())
+    }
+    fn hold(&mut self, id: &str) -> Result<&mut crate::custom_engine::HoldAdapter> {
+        self.usable(id)?;
+        self.holds
+            .get_mut(id)
+            .ok_or_else(|| anyhow::anyhow!("This engine is not set to API hold; recovery retained"))
+    }
+    /// Check one completed API hold between units. A returned payload must be
+    /// persisted before control continues.
+    pub fn watch(
+        &mut self,
+        snapshot: &crate::custom_engine::HoldSnapshot,
+    ) -> Option<crate::custom_engine::HoldSnapshot> {
+        self.hold(&snapshot.provider_id).ok()?.watch(snapshot)
+    }
+    pub fn note(&self, snapshot: &crate::custom_engine::HoldSnapshot) -> String {
+        self.holds
+            .get(&snapshot.provider_id)
+            .map_or_else(|| snapshot.note(), |hold| hold.note(snapshot))
+    }
+    /// Protection gaps reported by the holds since the last call.
+    pub fn take_events(&mut self) -> Vec<String> {
+        self.holds
+            .values_mut()
+            .flat_map(|hold| hold.take_events())
+            .collect()
+    }
+    fn adapter(
+        &mut self,
+        id: &str,
+    ) -> Result<&mut crate::custom_engine::Adapter<crate::custom_engine::WindowsEngineOs>> {
+        self.usable(id)?;
         self.adapters.get_mut(id).ok_or_else(|| {
             anyhow::anyhow!("Custom engine adapter is not configured; recovery retained")
         })
@@ -530,6 +591,16 @@ impl CustomRuntime {
 fn custom_entry(entry: &Entry<Payload>) -> Result<Entry<crate::custom_engine::Snapshot>> {
     match &entry.payload {
         Payload::Custom(snapshot) if entry.binding.kind == Kind::Custom => Ok(Entry {
+            binding: entry.binding.clone(),
+            payload: snapshot.clone(),
+            restore_complete: entry.restore_complete,
+        }),
+        _ => bail!("Custom engine kind/payload mismatch; recovery retained"),
+    }
+}
+fn hold_entry(entry: &Entry<Payload>) -> Result<Entry<crate::custom_engine::HoldSnapshot>> {
+    match &entry.payload {
+        Payload::Basalt(snapshot) if entry.binding.kind == Kind::Custom => Ok(Entry {
             binding: entry.binding.clone(),
             payload: snapshot.clone(),
             restore_complete: entry.restore_complete,
@@ -565,7 +636,9 @@ impl HermesRuntime {
                             crate::config::Provider::Process { apps, .. } => {
                                 apps.iter().map(|a| a.path.clone()).collect::<Vec<_>>()
                             }
-                            crate::config::Provider::Custom { profile, .. } => {
+                            crate::config::Provider::Custom { profile, .. }
+                                if !profile.holds_through_api() =>
+                            {
                                 vec![profile.target_exe.clone()]
                             }
                             _ => Vec::new(),
@@ -715,6 +788,11 @@ impl<B: Backend> Providers<'_, B> {
                 if provider.kind() == Kind::Hermes {
                     return Ok(crate::hermes_session::binding(provider.id()));
                 }
+                if let crate::config::Provider::Custom { profile, .. } = provider
+                    && profile.holds_through_api()
+                {
+                    return Ok(crate::custom_engine::hold_binding(provider.id()));
+                }
                 if provider.kind() == Kind::Custom {
                     return Ok(crate::custom_engine::binding(provider.id()));
                 }
@@ -743,7 +821,7 @@ fn wrap(entry: &Entry<Payload>) -> Entry<Routed<Payload, crate::ollama_session::
             Payload::LMStudio(_) => Routed::LMStudio(entry.payload.clone()),
             Payload::Ollama(snapshot) => Routed::Ollama(snapshot.clone()),
             // Never reached: `Providers` handles process/hermes/custom entries before routing.
-            Payload::Process(_) | Payload::Hermes(_) | Payload::Custom(_) => {
+            Payload::Process(_) | Payload::Hermes(_) | Payload::Custom(_) | Payload::Basalt(_) => {
                 Routed::LMStudio(entry.payload.clone())
             }
         },
@@ -776,6 +854,14 @@ impl<B: Backend> Runtime for Providers<'_, B> {
                 restore_complete: entry.restore_complete,
             });
         }
+        if *binding == crate::custom_engine::hold_binding(&binding.id) {
+            let entry = self.custom.hold(&binding.id)?.capture(binding, games)?;
+            return Ok(Entry {
+                binding: entry.binding,
+                payload: Payload::Basalt(entry.payload),
+                restore_complete: entry.restore_complete,
+            });
+        }
         if binding.kind == Kind::Custom {
             let entry = self.custom.adapter(&binding.id)?.capture(binding, games)?;
             return Ok(Entry {
@@ -801,6 +887,13 @@ impl<B: Backend> Runtime for Providers<'_, B> {
             return match &self.processes.adapter {
                 Some(adapter) if !entry.restore_complete => adapter.validate(&typed, games),
                 _ => typed.payload.validate(),
+            };
+        }
+        if matches!(entry.payload, Payload::Basalt(_)) {
+            let typed = hold_entry(entry)?;
+            return match self.custom.holds.get(&entry.binding.id) {
+                Some(hold) if !entry.restore_complete => hold.validate(&typed, games),
+                _ => crate::custom_engine::validate_entry(&typed),
             };
         }
         if entry.binding.kind == Kind::Custom || matches!(entry.payload, Payload::Custom(_)) {
@@ -832,6 +925,7 @@ impl<B: Backend> Runtime for Providers<'_, B> {
             (Payload::Process(old), Payload::Process(new)) => old.validate_transition(new),
             (Payload::Hermes(old), Payload::Hermes(new)) => old.validate_transition(new),
             (Payload::Custom(old), Payload::Custom(new)) => old.validate_transition(new),
+            (Payload::Basalt(old), Payload::Basalt(new)) => old.validate_transition(new),
             _ => bail!("Provider payload kind changed; all recovery retained"),
         }
     }
@@ -861,6 +955,13 @@ impl<B: Backend> Runtime for Providers<'_, B> {
                     Ok(())
                 }
             }
+            Payload::Basalt(snapshot) => match self.custom.holds.get(&snapshot.provider_id) {
+                Some(hold) => hold.begin(snapshot, intent),
+                None => {
+                    snapshot.begin();
+                    Ok(())
+                }
+            },
         }
     }
     fn complete(&self, payload: &Payload, intent: Intent) -> bool {
@@ -870,6 +971,7 @@ impl<B: Backend> Runtime for Providers<'_, B> {
             Payload::Process(snapshot) => intent == Intent::Pause && snapshot.pause_complete,
             Payload::Hermes(snapshot) => intent == Intent::Pause && snapshot.pause_complete,
             Payload::Custom(snapshot) => intent == Intent::Pause && snapshot.pause_complete,
+            Payload::Basalt(snapshot) => intent == Intent::Pause && snapshot.pause_complete,
         }
     }
     fn can_continue(&self, entry: &Entry<Payload>, intent: Intent) -> bool {
@@ -893,8 +995,20 @@ impl<B: Backend> Runtime for Providers<'_, B> {
         }
         self.router.retry(binding);
     }
+    fn retry_delay(
+        &self,
+        binding: &Binding,
+        error: &anyhow::Error,
+        usual: std::time::Duration,
+    ) -> std::time::Duration {
+        self.custom
+            .holds
+            .get(&binding.id)
+            .map_or(usual, |hold| hold.retry_delay(binding, error, usual))
+    }
     fn note(&self, payload: &Payload) -> String {
         match payload {
+            Payload::Basalt(snapshot) => self.custom.note(snapshot),
             Payload::LMStudio(_) => String::new(),
             Payload::Ollama(snapshot) => snapshot.note(),
             Payload::Process(snapshot) => snapshot.note(),
@@ -938,6 +1052,16 @@ impl<B: Backend> Runtime for Providers<'_, B> {
                 work: ProviderWork::Process(planned.work),
             });
         }
+        if matches!(entry.payload, Payload::Basalt(_)) {
+            let planned = self
+                .custom
+                .hold(&entry.binding.id)?
+                .plan(&hold_entry(entry)?, intent)?;
+            return Ok(Planned {
+                checkpoint: Payload::Basalt(planned.checkpoint),
+                work: ProviderWork::Hold(planned.work),
+            });
+        }
         if entry.binding.kind == Kind::Custom {
             let planned = self
                 .custom
@@ -974,6 +1098,13 @@ impl<B: Backend> Runtime for Providers<'_, B> {
                 let outcome = self.custom.adapter(&binding.id)?.execute(binding, work)?;
                 Ok(Outcome {
                     payload: Payload::Custom(outcome.payload),
+                    restore_complete: outcome.restore_complete,
+                })
+            }
+            ProviderWork::Hold(work) => {
+                let outcome = self.custom.hold(&binding.id)?.execute(binding, work)?;
+                Ok(Outcome {
+                    payload: Payload::Basalt(outcome.payload),
                     restore_complete: outcome.restore_complete,
                 })
             }

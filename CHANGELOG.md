@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.8.0 - 2026-12-19
+
+- Control Basalt 0.10.0 or later through its own HTTP API. GamePause asks the running server to unload and refuse new requests, confirms that nothing is loaded, and releases it after the game. The process is never stopped or started, and a failed request never falls back to stopping it. Add it under **Advanced > Custom engines** with the server's address and API key. Stopping and restarting the Basalt process remains available as a separate choice for older versions.
+- While a game runs, GamePause checks the hold on every tick. If the server restarted or something released the hold, it logs the gap and pauses again at once. A server that another controller already paused is neither paused nor woken.
+- Add a [shared hold interface](https://github.com/Vkuparin/gamepause-for-local-ai/blob/main/docs/HOLD-INTERFACE.md). Other programs of the same Windows user can see whether GamePause manages the inference engines and whether they are paused, and can hold them paused while they need the GPU. **Resume AI** ends those holds.
+- Fix a pause being reported as incomplete for one check when a game started just as a restore was about to begin.
+- `status.json` adds `external_holds` and `hold_interface`.
+
+Tested with a stand-in Basalt server that follows the 0.10.0 API, not with a real Basalt server, a real game session or the dashboard on a physical display. Settings remain version 5 and the recovery envelope version 3. Older builds refuse settings that contain a Basalt API profile, so finish pending recovery and remove that profile before downgrading.
+
 ## 2.7.1 - 2026-12-09
 
 - Fix GamePause getting stuck on Xbox game discovery when Windows AppX (`AppXSvc`) stalls or times out. Package discovery now reads installed AppX manifests directly from the registry instead of spawning PowerShell.

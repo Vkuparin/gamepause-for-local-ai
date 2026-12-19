@@ -57,6 +57,53 @@ struct Options {
     duration: f64,
     version: bool,
     help: bool,
+    hold: Option<crate::shared_hold::Command>,
+}
+/// The rest of a `--hold-*` command line. These commands talk to the running
+/// GamePause and take no other options.
+fn hold_command(
+    name: &str,
+    args: &mut dyn Iterator<Item = String>,
+) -> Result<crate::shared_hold::Command> {
+    use crate::shared_hold::Command;
+    let mut value = |what: &str| args.next().with_context(|| format!("{name} needs {what}"));
+    let mut command = match name {
+        "--hold-status" => Command::Status,
+        "--hold-acquire" => Command::Acquire {
+            name: value("a program name")?,
+            reason: None,
+            ttl: None,
+            pid: None,
+            wait: None,
+        },
+        "--hold-renew" => Command::Renew {
+            token: value("a token")?,
+            ttl: None,
+        },
+        "--hold-release" => Command::Release {
+            token: value("a token")?,
+        },
+        _ => bail!("Unknown argument {name}"),
+    };
+    while let Some(option) = args.next() {
+        let value = args
+            .next()
+            .with_context(|| format!("{option} needs a value"))?;
+        match (option.as_str(), &mut command) {
+            ("--ttl", Command::Acquire { ttl, .. } | Command::Renew { ttl, .. }) => {
+                *ttl = Some(value.parse().context("--ttl needs whole seconds")?);
+            }
+            ("--reason", Command::Acquire { reason, .. }) => *reason = Some(value),
+            ("--pid", Command::Acquire { pid, .. }) => {
+                *pid = Some(value.parse().context("--pid needs a process id")?);
+            }
+            ("--wait", Command::Acquire { wait, .. }) => {
+                *wait = Some(value.parse().context("--wait needs whole seconds")?);
+            }
+            _ => bail!("{option} does not belong to {name}"),
+        }
+    }
+    Ok(command)
 }
 fn options() -> Result<Options> {
     let mut options = Options::default();
@@ -79,6 +126,9 @@ fn options() -> Result<Options> {
             }
             "--version" => options.version = true,
             "--help" | "-h" => options.help = true,
+            hold if hold.starts_with("--hold-") => {
+                options.hold = Some(hold_command(hold, &mut args)?);
+            }
             _ => bail!("Unknown argument {arg}"),
         }
     }
@@ -104,17 +154,35 @@ fn options() -> Result<Options> {
     Ok(options)
 }
 
+/// Scripts call the hold commands, also through the windowed program, so a
+/// failure is an answer and an exit code, never a message box.
+fn answer_hold(result: Result<Value>) -> Result<()> {
+    let (reply, code) = match result {
+        Ok(reply) => (reply, 0),
+        Err(error) => (json!({"ok": false, "message": format!("{error:#}")}), 1),
+    };
+    println!("{}", serde_json::to_string_pretty(&reply)?);
+    std::process::exit(code)
+}
 pub fn main(console: bool) -> Result<()> {
-    let args = options()?;
+    let args = match options() {
+        Err(error) if std::env::args().any(|arg| arg.starts_with("--hold-")) => {
+            return answer_hold(Err(error));
+        }
+        args => args?,
+    };
     if args.version {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     if args.help {
         println!(
-            "GamePause for Local AI: pauses local AI for games\n--background --data-dir PATH --restore\nDevelopment and diagnostics: --headless --active --observe --duration SECONDS --doctor --discover --verify\nDefault: automatic pausing with a native dashboard. --background starts in the tray. --observe is a diagnostic override. --verify pauses/restores enabled LM Studio, Ollama and Hermes providers, using durable recovery; close games and the GUI first. --doctor never starts/stops the server or unloads models. --restore retries a pending restore when GamePause is not running and reports the result. Ollama is used when it is running and ignored when it is not; turn it off in Advanced settings or its enabled config field. Tested with Ollama 0.35.1 and 0.40.0. Local GGUF completion models are restored with their identity, context and the keep-alive time left at pause; other local models are unloaded without reload; full load options and conversations are not preserved."
+            "GamePause for Local AI: pauses local AI for games\n--background --data-dir PATH --restore\nDevelopment and diagnostics: --headless --active --observe --duration SECONDS --doctor --discover --verify\nFor other programs that need the GPU, while GamePause runs: --hold-status, --hold-acquire NAME [--ttl SECONDS] [--reason TEXT] [--pid PID] [--wait SECONDS], --hold-renew TOKEN [--ttl SECONDS], --hold-release TOKEN\nDefault: automatic pausing with a native dashboard. --background starts in the tray. --observe is a diagnostic override. --verify pauses/restores enabled LM Studio, Ollama and Hermes providers, using durable recovery; close games and the GUI first. --doctor never starts/stops the server or unloads models. --restore retries a pending restore when GamePause is not running and reports the result. Ollama is used when it is running and ignored when it is not; turn it off in Advanced settings or its enabled config field. Tested with Ollama 0.35.1 and 0.40.0. Local GGUF completion models are restored with their identity, context and the keep-alive time left at pause; other local models are unloaded without reload; full load options and conversations are not preserved."
         );
         return Ok(());
+    }
+    if let Some(command) = &args.hold {
+        return answer_hold(crate::shared_hold::run(command));
     }
     let folder = args.folder.unwrap_or_else(config::data_directory);
     if args.doctor {
@@ -175,6 +243,16 @@ pub fn main(console: bool) -> Result<()> {
     }
     let backend = OptionalBackend::new(config.clone(), Some(folder.clone()));
     let mut engine = Engine::new(config.clone(), backend, folder.join("state.json"))?;
+    let holds = match crate::shared_hold::Registry::open(&folder) {
+        Ok(holds) => Some(Arc::new(holds)),
+        Err(error) => {
+            log(&folder, &format!("Shared hold interface is off: {error:#}"));
+            None
+        }
+    };
+    if let Some(holds) = &holds {
+        engine.use_holds(holds.clone());
+    }
     if args.restore || args.verify {
         if config.mode != "active" {
             bail!("Observe mode cannot restore or verify models");
@@ -212,6 +290,7 @@ pub fn main(console: bool) -> Result<()> {
                 bail!("{}", report.summary);
             }
         } else {
+            engine.release_holds();
             engine.restore(&mut cancelled)?;
             if engine.pending() {
                 bail!("Restoration deferred; recovery pending");
@@ -236,6 +315,7 @@ pub fn main(console: bool) -> Result<()> {
         message: "Starting GamePause".into(),
         disabled: false,
         manual_pause: false,
+        external_holds: None,
         pending: engine.pending(),
         active_mode: config.mode == "active",
         config: config.clone(),
@@ -269,6 +349,14 @@ pub fn main(console: bool) -> Result<()> {
         power: Default::default(),
     }));
     let (tx, rx) = mpsc::channel();
+    let hold_server = holds.and_then(|holds| {
+        let wake = tx.clone();
+        crate::shared_hold::Server::start(holds, move || {
+            let _ = wake.send(Action::HoldsChanged);
+        })
+        .inspect_err(|error| log(&folder, &format!("Shared hold interface is off: {error:#}")))
+        .ok()
+    });
     if args.headless {
         let power_signal = state
             .lock()
@@ -302,6 +390,8 @@ pub fn main(console: bool) -> Result<()> {
             result
         });
         tray::run(state, tx, folder, !args.background)?;
+        // Its sender would otherwise keep the watcher's queue open.
+        drop(hold_server);
         handle
             .join()
             .map_err(|_| anyhow::anyhow!("Monitoring thread panicked"))??;
@@ -625,6 +715,8 @@ fn run(
             }
         }
     });
+    // Lets programs ask for a pause from the start; discovery may take a while.
+    engine.publish_holds(false);
     let mut scanner = Scanner::new(engine.config.clone())?;
     let mut power_generation = 0;
     let guard_power = power.clone();
@@ -733,7 +825,7 @@ fn run(
         let actions = queued.take().into_iter().chain(commands.try_iter());
         let mut quit = false;
         for action in actions {
-            if matches!(action, Action::PowerChanged) {
+            if matches!(action, Action::PowerChanged | Action::HoldsChanged) {
                 continue;
             }
             if matches!(action, Action::Quit) {
@@ -839,7 +931,8 @@ fn run(
                 }
             }
             let guard_games = recovery_games(&engine, &games);
-            let guarded_scan = engine.pending() || engine.gameplay.active() || engine.manual_pause;
+            let guarded_scan =
+                engine.pending() || engine.gameplay.active() || engine.paused_by_hand();
             let detection_input = DetectionInput {
                 power: power.clone(),
                 power_generation,
@@ -950,13 +1043,17 @@ fn run(
             if !ask_prompt.is_empty()
                 && !gaming
                 && !engine.pending()
-                && !engine.manual_pause
+                && !engine.paused_by_hand()
                 && engine.config.mode != "observe"
             {
                 engine.message = format!(
                     "{} is running; AI kept running. Choose Pause AI for this game to free memory.",
                     ask_prompt.join(", ")
                 );
+            }
+            engine.publish_holds(gaming);
+            for event in engine.take_events() {
+                log(&folder, &event);
             }
             let status = status_payload(&engine, &active, games.len(), &errors, frame.inaccessible);
             if let Ok(mut shared) = state.lock() {
@@ -982,7 +1079,8 @@ fn run(
                 shared.activity = engine.activity;
                 shared.message = engine.message.clone();
                 shared.disabled = engine.disabled;
-                shared.manual_pause = engine.manual_pause;
+                shared.manual_pause = engine.paused_by_hand();
+                shared.external_holds = engine.holds().names();
                 shared.pause_completions = engine.pause_completions;
                 shared.restore_completions = engine.restore_completions;
                 shared.provider_statuses = engine.provider_statuses.clone();
@@ -1053,6 +1151,7 @@ fn run(
                 ask_approved.clear();
                 engine.gameplay.revoke();
                 engine.activity = Activity::DetectionUnavailable;
+                engine.publish_holds(false);
                 if let Ok(mut shared) = state.lock() {
                     shared.activity = Activity::DetectionUnavailable;
                     shared.detection_ok = false;
@@ -1099,6 +1198,9 @@ pub(crate) fn status_payload<B: crate::lmstudio::Backend>(
         "installed_locations": installed_locations,
         "detection_disabled": engine.disabled,
         "manual_pause": engine.manual_pause,
+        "external_holds": engine.holds().names(),
+        "hold_interface": engine.holds().address().map(|pipe| json!({
+            "version": crate::shared_hold::VERSION, "pipe": pipe})),
         "last_error": engine.last_error,
         "discovery_errors": discovery_errors,
         "inaccessible_processes": inaccessible_processes,

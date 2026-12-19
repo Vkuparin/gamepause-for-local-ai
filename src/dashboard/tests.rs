@@ -915,6 +915,91 @@ fn view_data_reports_custom_engines_by_id_without_false_model_claims() {
     }
 }
 
+/// A Basalt profile that is held through its API.
+fn sample_api_hold(id: &str) -> crate::config::Provider {
+    let mut profile = crate::custom_engine::PresetTemplate::basalt_api().draft_profile();
+    profile.endpoint.as_mut().unwrap().sealed_bearer = Some("00".into());
+    crate::config::Provider::Custom {
+        id: id.into(),
+        enabled: true,
+        profile: Box::new(profile),
+    }
+}
+
+#[test]
+fn api_holds_have_their_own_status_words_and_editor() {
+    use crate::{
+        coordinator::{Report, State},
+        provider::{Guarantee, Kind},
+    };
+    let mut state = fixture();
+    state.config.advanced_settings_visible = true;
+    state.config.providers.push(sample_api_hold("basalt-1"));
+    for (reported, note, expected) in [
+        (
+            State::Paused,
+            "Held through its API;",
+            "Paused through its API",
+        ),
+        (
+            State::Paused,
+            "Held by another controller;",
+            "Held by another controller",
+        ),
+        (
+            State::Paused,
+            "Basalt was not running; nothing to hold.",
+            "Not running",
+        ),
+        (State::Deferred, "", "Draining"),
+        (State::Restored, "", "Accepting requests"),
+    ] {
+        state.provider_statuses = vec![Report {
+            id: "basalt-1".into(),
+            kind: Kind::Custom,
+            guarantee: Guarantee::SupportedFields,
+            state: reported,
+            pending: false,
+            error: String::new(),
+            retry_seconds: None,
+            note: note.into(),
+        }];
+        let rows = view_data::provider_status(&state);
+        let row = rows.iter().find(|row| row.0 == "Basalt:").unwrap();
+        assert_eq!(row.1, expected);
+    }
+
+    let mut d = dashboard(state.clone());
+    d.settings_page = SettingsPage::CustomEngines;
+    d.custom_editor.selected_id = Some("basalt-1".into());
+    d.custom_editor.adding = true;
+    let ctx = Context::default();
+    design::fonts(&ctx);
+    ctx.enable_accesskit();
+    let output = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 2000.0))),
+            ..Default::default()
+        },
+        |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                d.advanced(
+                    ui,
+                    &state,
+                    design::Palette::for_mode(true, false, Look::Running),
+                );
+            });
+        },
+    );
+    let shown = format!("{:?}", output.platform_output.accesskit_update);
+    assert!(shown.contains("API key"));
+    assert!(shown.contains("API hold, recommended"));
+    assert!(shown.contains("older Basalt (process stop)"));
+    for process_only in ["Startup script", "Stop method", "Engine program"] {
+        assert!(!shown.contains(process_only), "{process_only}");
+    }
+}
+
 #[test]
 fn custom_engines_settings_page_renders_without_panicking() {
     let mut state = fixture();

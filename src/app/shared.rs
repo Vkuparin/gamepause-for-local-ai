@@ -48,6 +48,8 @@ pub enum Action {
     },
     Doctor,
     PowerChanged,
+    /// Another program acquired or released a hold; only wakes the watcher.
+    HoldsChanged,
     Quit,
     Settings(Box<Config>),
     AdvancedSettings(Box<Config>),
@@ -91,7 +93,10 @@ pub struct Shared {
     pub detection_ok: bool,
     pub message: String,
     pub disabled: bool,
+    /// AI is held paused without a game: by the user or by another program.
     pub manual_pause: bool,
+    /// The programs holding AI paused through the shared hold interface.
+    pub external_holds: Option<String>,
     pub pending: bool,
     pub active_mode: bool,
     pub config: Config,

@@ -456,7 +456,9 @@ impl Probe {
 /// as the Authorization header value and never appears in diagnostics.
 /// Empty tokens and tokens with control characters (CR/LF/NUL and the
 /// rest) are refused: a header value cannot carry them safely.
-fn bearer_header(profile: &CustomProfile) -> std::result::Result<Option<String>, ProbeCategory> {
+pub(super) fn bearer_header(
+    profile: &CustomProfile,
+) -> std::result::Result<Option<String>, ProbeCategory> {
     let Some(sealed) = profile
         .endpoint
         .as_ref()
@@ -568,7 +570,7 @@ fn get_bounded(
 /// io error may sit behind wrappers. Connection refusals and resets stay
 /// `Transport`: they say the listener did not answer, not that time ran
 /// out.
-fn is_timeout(transport: &ureq::Transport) -> bool {
+pub(super) fn is_timeout(transport: &ureq::Transport) -> bool {
     let mut current: Option<&(dyn std::error::Error + 'static)> = transport.source();
     for _ in 0..5 {
         let Some(source) = current else {

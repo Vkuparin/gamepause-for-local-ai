@@ -61,6 +61,121 @@ impl CustomEngineEditor {
         self.synced_id = None;
     }
 
+    /// The sealed token row. Returns whether the draft changed.
+    fn bearer_fields(
+        &mut self,
+        ui: &mut Ui,
+        p: Palette,
+        profile: &mut CustomProfile,
+        label: &str,
+        validation_error: &mut Option<String>,
+    ) -> bool {
+        let mut dirty = false;
+        let has_endpoint = profile.endpoint.is_some();
+        let has_token = profile
+            .endpoint
+            .as_ref()
+            .and_then(|e| e.sealed_bearer.as_ref())
+            .is_some();
+        ui.add_enabled_ui(has_endpoint, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("{label}:"));
+                ui.colored_label(
+                    p.muted,
+                    if has_token {
+                        "Saved, sealed for this Windows user"
+                    } else {
+                        "Not set"
+                    },
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut self.bearer_input)
+                        .password(true)
+                        .hint_text("Enter to set or replace"),
+                );
+                if ui
+                    .add_enabled(
+                        !self.bearer_input.is_empty(),
+                        Button::new(if has_token { "Replace" } else { "Set" }),
+                    )
+                    .clicked()
+                {
+                    match seal_bearer_for_profile(&self.bearer_input) {
+                        Ok(sealed) => {
+                            if let Some(ep) = &mut profile.endpoint {
+                                ep.sealed_bearer = Some(sealed);
+                                dirty = true;
+                            }
+                            self.bearer_input.clear();
+                        }
+                        Err(e) => {
+                            *validation_error = Some(format!("{e:#}"));
+                        }
+                    }
+                }
+                if has_token && ui.button("Clear").clicked() {
+                    if let Some(ep) = &mut profile.endpoint {
+                        ep.sealed_bearer = None;
+                        dirty = true;
+                    }
+                    self.bearer_input.clear();
+                }
+            });
+        });
+
+        dirty
+    }
+
+    /// Everything an engine held through its own API needs.
+    fn api_hold_fields(
+        &mut self,
+        ui: &mut Ui,
+        p: Palette,
+        profile: &mut CustomProfile,
+        validation_error: &mut Option<String>,
+    ) -> bool {
+        let mut dirty = false;
+        ui.colored_label(
+            p.muted,
+            "GamePause asks the running server to unload and refuse new requests, and releases it \
+             afterwards. It never stops or starts the process. Basalt 0.10 or later is required.",
+        );
+        ui.add_space(4.0);
+        ui.label("Basalt address (the server itself, not a proxy)");
+        if ui
+            .add(TextEdit::singleline(&mut self.endpoint_addr).hint_text("127.0.0.1:8080"))
+            .changed()
+        {
+            let sealed_bearer = profile.endpoint.take().and_then(|e| e.sealed_bearer);
+            let address = self.endpoint_addr.trim().to_string();
+            profile.endpoint = (!address.is_empty()).then_some(Endpoint {
+                address,
+                sealed_bearer,
+            });
+            dirty = true;
+        }
+        dirty |= self.bearer_fields(ui, p, profile, "API key", validation_error);
+        ui.colored_label(
+            p.muted,
+            "A server started without an API key accepts any text here.",
+        );
+        ui.add_space(4.0);
+        ui.collapsing("Advanced options", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Reload timeout (seconds, at least 120 is always allowed)");
+                dirty |= ui
+                    .add(
+                        DragValue::new(&mut profile.startup_timeout_secs)
+                            .range(STARTUP_TIMEOUT_RANGE),
+                    )
+                    .changed();
+            });
+        });
+        dirty
+    }
+
     fn sync_from(&mut self, id: &str, profile: &CustomProfile) {
         if self.synced_id.as_deref() == Some(id) {
             return;
@@ -214,8 +329,8 @@ impl Dashboard {
         });
         ui.colored_label(
             p.muted,
-            "Pause local inference servers you start with your own scripts. Each enabled engine \
-             must use a distinct executable.",
+            "Pause other local inference servers: through Basalt's own API, or by stopping a \
+             program and starting it again with your script.",
         );
 
         if self.custom_editor.adding {
@@ -229,12 +344,7 @@ impl Dashboard {
                 );
                 ui.horizontal_wrapped(|ui| {
                     for template in PresetTemplate::all() {
-                        let label = format!(
-                            "{} ({})",
-                            template.suggested_name,
-                            preset_support_label(template.preset)
-                        );
-                        if ui.button(label).clicked() {
+                        if ui.button(template.label).clicked() {
                             let id =
                                 generate_custom_id(&self.edit_config.providers, template.preset);
                             let profile = template.draft_profile();
@@ -369,6 +479,27 @@ impl Dashboard {
                             ui.label("Name");
                             dirty |= ui.text_edit_singleline(&mut profile.name).changed();
 
+                            if profile.holds_through_api() {
+                                dirty |= self.custom_editor.api_hold_fields(
+                                    ui,
+                                    p,
+                                    profile,
+                                    &mut validation_error,
+                                );
+                                ui.add_space(6.0);
+                                dirty |= ui
+                                    .styled_checkbox(enabled, "Pause this engine while gaming")
+                                    .changed();
+                                return;
+                            }
+                            if profile.preset == Preset::Basalt {
+                                ui.colored_label(
+                                    p.muted,
+                                    "This profile stops and restarts the Basalt process. For \
+                                     Basalt 0.10 or later, add the API hold template instead.",
+                                );
+                            }
+
                             ui.label("Engine program (.exe)");
                             ui.horizontal(|ui| {
                                 dirty |= ui.text_edit_singleline(&mut profile.target_exe).changed();
@@ -412,6 +543,7 @@ impl Dashboard {
                                 Some(StopMethod::Terminate) => {
                                     "Terminate engine process (may interrupt work)"
                                 }
+                                Some(StopMethod::BasaltApi) => "Hold through the Basalt API",
                             };
                             ComboBox::from_id_salt(("stop-method", selected_id.as_str()))
                                 .selected_text(stop_label)
@@ -490,6 +622,7 @@ impl Dashboard {
                                         )
                                         .changed();
                                 }
+                                Some(StopMethod::BasaltApi) => (),
                                 None => {
                                     ui.colored_label(
                                         p.muted,
@@ -566,66 +699,13 @@ impl Dashboard {
                                 }
 
                                 let has_endpoint = profile.endpoint.is_some();
-                                let has_token = profile
-                                    .endpoint
-                                    .as_ref()
-                                    .and_then(|e| e.sealed_bearer.as_ref())
-                                    .is_some();
-                                ui.add_enabled_ui(has_endpoint, |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label("Bearer token:");
-                                        ui.colored_label(
-                                            p.muted,
-                                            if has_token {
-                                                "Token configured"
-                                            } else {
-                                                "No token"
-                                            },
-                                        );
-                                    });
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.add(
-                                            TextEdit::singleline(
-                                                &mut self.custom_editor.bearer_input,
-                                            )
-                                            .password(true)
-                                            .hint_text("Enter token to set or replace"),
-                                        );
-                                        if ui
-                                            .add_enabled(
-                                                !self.custom_editor.bearer_input.is_empty(),
-                                                Button::new(if has_token {
-                                                    "Replace token"
-                                                } else {
-                                                    "Set token"
-                                                }),
-                                            )
-                                            .clicked()
-                                        {
-                                            match seal_bearer_for_profile(
-                                                &self.custom_editor.bearer_input,
-                                            ) {
-                                                Ok(sealed) => {
-                                                    if let Some(ep) = &mut profile.endpoint {
-                                                        ep.sealed_bearer = Some(sealed);
-                                                        dirty = true;
-                                                    }
-                                                    self.custom_editor.bearer_input.clear();
-                                                }
-                                                Err(e) => {
-                                                    validation_error = Some(format!("{e:#}"));
-                                                }
-                                            }
-                                        }
-                                        if has_token && ui.button("Clear token").clicked() {
-                                            if let Some(ep) = &mut profile.endpoint {
-                                                ep.sealed_bearer = None;
-                                                dirty = true;
-                                            }
-                                            self.custom_editor.bearer_input.clear();
-                                        }
-                                    });
-                                });
+                                dirty |= self.custom_editor.bearer_fields(
+                                    ui,
+                                    p,
+                                    profile,
+                                    "Bearer token",
+                                    &mut validation_error,
+                                );
 
                                 ui.add_space(4.0);
                                 ui.add_enabled_ui(has_endpoint, |ui| {

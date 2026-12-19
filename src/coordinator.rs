@@ -3,7 +3,7 @@
 use crate::{
     config::normalized_endpoint,
     discovery::Game,
-    provider::{Guarantee, InferenceBusy, Kind, ManualRetryRequired},
+    provider::{Draining, Guarantee, InferenceBusy, Kind, ManualRetryRequired},
     recovery::{Binding, Entry, Intent, Journal, Session},
 };
 use anyhow::{Context, Result, bail};
@@ -40,6 +40,11 @@ pub trait Runtime {
     }
     /// A provider retry starts a fresh attempt with new verification evidence.
     fn retry(&self, _binding: &Binding) {}
+    /// How long to wait after a failed or deferred unit. `usual` is the
+    /// configured retry interval.
+    fn retry_delay(&self, _binding: &Binding, _error: &anyhow::Error, usual: Duration) -> Duration {
+        usual
+    }
     /// Factual limits of a successful operation, such as models that were
     /// unloaded but are outside the restore guarantee. Never an error.
     fn note(&self, _payload: &Self::Payload) -> String {
@@ -166,6 +171,27 @@ impl<P> Continuation<P> {
                 State::Paused | State::Restored => false,
                 _ => true,
             })
+    }
+    /// Replace one entry's payload after its adapter found that a completed
+    /// pause no longer holds, and schedule that provider again at once. The
+    /// caller persists the same journal before any further control.
+    pub fn reopen(&mut self, id: &str, payload: P) {
+        let Some(entry) = self
+            .journal
+            .as_mut()
+            .and_then(|journal| journal.providers.iter_mut().find(|e| e.binding.id == id))
+        else {
+            return;
+        };
+        entry.payload = payload;
+        self.dirty = true;
+        self.status.insert(
+            id.into(),
+            Status {
+                state: State::Pausing,
+                ..Default::default()
+            },
+        );
     }
     pub fn request_retry(&mut self) {
         for status in self.status.values_mut() {
@@ -369,6 +395,13 @@ impl<R: Runtime, S: Store<R::Payload>> Coordinator<R, S> {
             return;
         }
         self.continuing.remove(id);
+        let delay = self
+            .configured
+            .iter()
+            .find(|binding| binding.id == id)
+            .map_or(self.retry, |binding| {
+                self.runtime.retry_delay(binding, &error, self.retry)
+            });
         self.status.insert(
             id.into(),
             Status {
@@ -377,8 +410,10 @@ impl<R: Runtime, S: Store<R::Payload>> Coordinator<R, S> {
                 } else {
                     State::Failed
                 },
-                error: format!("{error:#}"),
-                retry_at: now.saturating_add(self.retry),
+                error: error
+                    .downcast_ref::<Draining>()
+                    .map_or_else(|| format!("{error:#}"), |draining| draining.0.clone()),
+                retry_at: now.saturating_add(delay),
                 manual_retry: error.downcast_ref::<ManualRetryRequired>().is_some(),
                 note: String::new(),
             },
@@ -805,7 +840,10 @@ pub(crate) fn validate_bindings<'a>(bindings: impl Iterator<Item = &'a Binding>)
         }
         if binding.kind == Kind::Custom {
             custom_count += 1;
-            if custom_count > 8 || binding != &crate::custom_engine::binding(&binding.id) {
+            if custom_count > 8
+                || (binding != &crate::custom_engine::binding(&binding.id)
+                    && binding != &crate::custom_engine::hold_binding(&binding.id))
+            {
                 bail!("Unsupported custom engine provider binding; recovery retained");
             }
             continue;

@@ -107,6 +107,11 @@ impl<B: Backend> Engine<B> {
                     }
                     bail!("Game detected; recovery retained");
                 }
+                // Also when nothing was left to do: a restore that was called off
+                // before its first unit leaves a complete pause behind.
+                if coordinator.pause_complete() {
+                    return Ok(());
+                }
                 if step == Step::Idle {
                     let failures = coordinator
                         .reports(now)
@@ -126,17 +131,20 @@ impl<B: Backend> Engine<B> {
                     if !failures.is_empty() {
                         bail!("{}", failures.join("; "));
                     }
-                    if coordinator
+                    let waiting = coordinator
                         .statuses()
                         .values()
-                        .any(|status| status.state == State::Deferred)
-                    {
-                        return Err(crate::provider::InferenceBusy.into());
+                        .filter(|status| status.state == State::Deferred)
+                        .map(|status| status.error.clone())
+                        .collect::<Vec<_>>();
+                    if !waiting.is_empty() {
+                        let usual = crate::provider::InferenceBusy.to_string();
+                        if waiting.iter().all(|detail| *detail == usual) {
+                            return Err(crate::provider::InferenceBusy.into());
+                        }
+                        return Err(crate::provider::Draining::error(waiting.join("; ")));
                     }
                     bail!("Provider pause is incomplete; recovery retained");
-                }
-                if coordinator.pause_complete() {
-                    return Ok(());
                 }
                 if step == Step::Captured {
                     self.activity = Activity::Unloading;
@@ -164,6 +172,7 @@ impl<B: Backend> Engine<B> {
                                         snapshot.pause_units()
                                     }
                                     crate::recovery::Payload::Custom(snapshot) => snapshot.units(),
+                                    crate::recovery::Payload::Basalt(snapshot) => snapshot.units(),
                                 })
                                 .sum::<usize>()
                         })
@@ -200,6 +209,7 @@ impl<B: Backend> Engine<B> {
                         crate::recovery::Payload::Hermes(snapshot) => snapshot.units(),
                         crate::recovery::Payload::Process(snapshot) => snapshot.units(),
                         crate::recovery::Payload::Custom(snapshot) => snapshot.units(),
+                        crate::recovery::Payload::Basalt(snapshot) => snapshot.units(),
                     })
                     .sum::<usize>()
                     .saturating_mul(2)
@@ -310,6 +320,55 @@ impl<B: Backend> Engine<B> {
         drop(runtime);
         self.coordinator_memory = Some(memory);
         result
+    }
+    /// Check completed API holds before trusting them for another tick. A hold
+    /// that ended early is recorded durably and paused again by the caller.
+    pub(super) fn watch_holds(&mut self) -> Result<()> {
+        let Some(journal) = &self.recovery else {
+            return Ok(());
+        };
+        if journal.session.intent != Intent::Pause
+            || self
+                .coordinator_memory
+                .as_ref()
+                .is_none_or(|memory| memory.persistence_pending())
+        {
+            return Ok(());
+        }
+        let mut updated = journal.clone();
+        let mut reopened = Vec::new();
+        for entry in &mut updated.providers {
+            let crate::recovery::Payload::Basalt(snapshot) = &mut entry.payload else {
+                continue;
+            };
+            let lost = self.custom_runtime.watch(snapshot);
+            if let Some(report) = self
+                .provider_statuses
+                .iter_mut()
+                .find(|report| report.id == entry.binding.id)
+            {
+                report.note = self
+                    .custom_runtime
+                    .note(lost.as_ref().unwrap_or(&*snapshot));
+            }
+            if let Some(lost) = lost {
+                snapshot.validate_transition(&lost)?;
+                *snapshot = lost;
+                reopened.push((entry.binding.id.clone(), entry.payload.clone()));
+            }
+        }
+        if reopened.is_empty() {
+            return Ok(());
+        }
+        // The continuation keeps a write obligation of its own, so a failed
+        // save here still blocks control until the gap is durable.
+        if let Some(memory) = &mut self.coordinator_memory {
+            for (id, payload) in reopened {
+                memory.reopen(&id, payload);
+            }
+        }
+        self.recovery = Some(updated);
+        crate::recovery::save(&self.path, self.recovery.as_ref())
     }
     pub(super) fn provider_work_ready(&self, intent: Intent, now: f64) -> bool {
         self.coordinator_memory

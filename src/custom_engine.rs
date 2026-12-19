@@ -7,8 +7,12 @@
 //! with later tickets; the bounded read-only HTTP observation helper is
 //! here. The boundary itself is injectable and fully exercised against
 //! stand-ins in tests.
+mod basalt_api;
 mod check;
 mod config;
+#[cfg(test)]
+pub(crate) mod fake_basalt;
+mod hold;
 mod launch;
 mod native;
 mod presets;
@@ -26,6 +30,10 @@ pub use config::{
     BusyProbe, CustomProfile, DEFAULT_STARTUP_TIMEOUT_SECS, DEFAULT_STOP_TIMEOUT_SECS, Endpoint,
     Launcher, Preset, ProbeValue, ReadyProbe, STARTUP_TIMEOUT_RANGE, STOP_TIMEOUT_RANGE,
     StopMethod,
+};
+pub use hold::{
+    GapReason, HoldAdapter, HoldOs, HoldSnapshot, HoldStage, HoldWork, Instance, hold_binding,
+    validate_entry,
 };
 pub use launch::{
     FileFingerprint, LaunchReceipt, LauncherEvidence, LauncherKind, LauncherPlan, build_command,

@@ -508,9 +508,23 @@ fn probe_value_is_a_typed_scalar() {
 #[test]
 fn preset_templates_are_pure_and_incomplete() {
     let templates = PresetTemplate::all();
-    assert_eq!(templates.len(), 2);
+    assert_eq!(templates.len(), 3);
     assert_eq!(templates[0].preset, Preset::Generic);
     assert_eq!(templates[1].preset, Preset::Basalt);
+    assert!(templates[1].api_hold && templates[1].label.contains("recommended"));
+    assert_eq!(templates[2], PresetTemplate::basalt());
+
+    // Basalt 0.10+: only the API key is missing, and no process detail exists.
+    let hold = PresetTemplate::basalt_api().draft_profile();
+    assert!(hold.holds_through_api());
+    assert!(hold.target_exe.is_empty() && hold.launcher.path.is_empty());
+    assert!(hold.busy.is_none() && hold.ready.is_none());
+    let saved = serde_json::to_value(&hold).unwrap();
+    assert!(saved.get("target_exe").is_none() && saved.get("launcher").is_none());
+    assert_eq!(
+        serde_json::from_value::<CustomProfile>(saved).unwrap(),
+        hold
+    );
 
     // Generic: no endpoint, no probes, no secrets, no commands.
     let generic = PresetTemplate::generic().draft_profile();

@@ -1,5 +1,16 @@
 # Validation
 
+## Basalt API holds and the shared hold interface - 2026-12-19
+
+**Not exercised live.** No real Basalt server, GPU, game or model was used. The API contract was read from Basalt 0.10.0's documentation and source and reproduced by an in-process HTTP server (`custom_engine/fake_basalt.rs`).
+
+- **Adapter** (`custom_engine::hold::tests`): busy replies until unloaded, the 60-second drain limit, malformed and contradictory replies, refused versions, missing identity, HTTP 401/403/404, a server already paused by others, an absent server, wake replies 409 and 503, dropped pause and wake connections, restarts and foreign releases during a hold, a silent server, several models, key rotation, and journal strictness.
+- **Engine** (`engine::tests::basalt_hold`): a full game cycle, draining status, re-pause in the same tick, recovery after a GamePause restart, release retries, the scoped live test, and the interplay of game, manual and external holds.
+- **Interface** (`shared_hold::tests`): token ownership, request limits, expiry, process-bound holds, persistence, and the real named pipe with parallel and stalled clients.
+- **Whole program**: a headless development build with a private data folder and a stand-in server paused it for a command-line hold, reported `paused`, and released it.
+
+**Still to verify live**: memory actually freed by a real server, reload time, draining of a real generation, a real restart during a game, several loaded models, the dashboard page on a physical display, and programs other than the bundled client. Sleep and wake with a hold in place is also untested.
+
 ## Custom engines & Basalt v0.7.0 live acceptance - 2026-12-07
 
 An authorized live acceptance run validated the custom-engine provider (`Kind::Custom`, `Payload::Custom`) against native Windows Basalt `v0.7.0` using a private data directory (`%TEMP%\gamepause-basalt-live\data`), with LM Studio, Ollama, Hermes, and Process disabled and Microsoft-signed `C:\Windows\System32\waitfor.exe` registered as the sole test game. The local supervisor (`guardian.py`) was frozen for the test and left untouched; `%LOCALAPPDATA%\GamePause` was never touched.

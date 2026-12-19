@@ -53,6 +53,8 @@ pub enum Payload {
     Process(crate::process_session::Snapshot),
     Hermes(crate::hermes_session::Snapshot),
     Custom(crate::custom_engine::Snapshot),
+    /// A custom engine held through its own API instead of being stopped.
+    Basalt(crate::custom_engine::HoldSnapshot),
 }
 impl Payload {
     pub fn lm(&self) -> Result<&Snapshot> {
@@ -218,6 +220,16 @@ impl Journal {
                     {
                         bail!("Custom-engine recovery binding/progress mismatch; source retained");
                     }
+                }
+                (Payload::Basalt(snapshot), Kind::Custom, Guarantee::SupportedFields) => {
+                    if self.session.intent == Intent::Restore && snapshot.pause_complete {
+                        bail!("Basalt hold progress conflicts with its release; source retained");
+                    }
+                    crate::custom_engine::validate_entry(&Entry {
+                        binding: binding.clone(),
+                        payload: snapshot.clone(),
+                        restore_complete: entry.restore_complete,
+                    })?;
                 }
                 _ => bail!("Recovery provider kind/payload/guarantee mismatch; source retained"),
             }

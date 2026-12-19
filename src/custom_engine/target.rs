@@ -317,6 +317,9 @@ pub fn stop_target<O: EngineOs + ?Sized>(
             let helper = os.start_stop_command(path, working_dir.as_deref())?;
             Ok(StopResult::CommandIssued(helper))
         }
+        StopMethod::BasaltApi => {
+            bail!("This engine is held through its API; its process is never stopped")
+        }
         StopMethod::Terminate => {
             let descendants = os.descendants(&live)?;
             if !descendants.is_empty() {

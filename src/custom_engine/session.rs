@@ -475,6 +475,9 @@ impl<O: EngineOs, C: Clock> Adapter<O, C> {
         {
             bail!("Invalid custom-engine adapter binding");
         }
+        if profile.holds_through_api() {
+            bail!("An API hold never uses the process adapter");
+        }
         Ok(Self {
             os,
             clock,
@@ -1465,6 +1468,9 @@ impl<O: EngineOs, C: Clock> Runtime for Adapter<O, C> {
                         seal_value(&stop_evidence)?
                     }
                     StopMethod::Terminate => String::new(),
+                    StopMethod::BasaltApi => {
+                        bail!("An API hold never uses the process adapter")
+                    }
                 };
                 (
                     instance.found.pid,

@@ -120,6 +120,19 @@ impl Dashboard {
                     });
                 },
                 Modal::Verify=> {ui.label("This live test captures settings, unloads models and restores them. It can interrupt current inference. Recovery safeguards and fresh game checks remain in force.");},
+                Modal::VerifyCustomEngine { name, id, .. }
+                    if s.config.providers.iter().any(|provider| {
+                        provider.id() == id
+                            && matches!(provider, crate::config::Provider::Custom { profile, .. }
+                                if profile.holds_through_api())
+                    }) =>
+                {
+                    ui.label(format!(
+                        "This asks {name} to unload and refuse new requests, then releases it. \
+                         Requests it already accepted are allowed to finish. Its process is not \
+                         stopped. Other engines are not tested."
+                    ));
+                }
                 Modal::VerifyCustomEngine { name, .. } => {
                     ui.label(format!(
                         "This stops and restarts {name}. Active requests may be interrupted; \

@@ -187,6 +187,28 @@ pub(super) fn inventory_identity(pid: u32) -> Result<Option<(String, u64)>> {
     }
     Ok(Some((path, birth)))
 }
+/// Whether the process that had `pid` at `observed_at` (Unix seconds) is
+/// provably gone: the id is free, the process exited, or a younger process
+/// reused the id. A process that exists but cannot be read is not gone.
+pub fn pid_gone(pid: u32, observed_at: u64) -> bool {
+    const UNIX_EPOCH_SECONDS: u64 = 11_644_473_600;
+    let raw = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        )
+    };
+    if raw.is_null() {
+        return unsafe { GetLastError() } == ERROR_INVALID_PARAMETER;
+    }
+    let handle = Handle(raw);
+    let exited = unsafe { WaitForSingleObject(handle.0, 0) } == WAIT_OBJECT_0;
+    exited
+        || created_at(&handle).is_ok_and(|created| {
+            (created / 10_000_000).saturating_sub(UNIX_EPOCH_SECONDS) > observed_at + 1
+        })
+}
 fn read<T: Copy>(process: HANDLE, address: usize) -> Result<T> {
     let mut value = std::mem::MaybeUninit::<T>::zeroed();
     let mut done = 0usize;

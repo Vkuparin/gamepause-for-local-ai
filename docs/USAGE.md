@@ -82,6 +82,7 @@ GamePause is used through its window and tray menu. `GamePause.exe` accepts a fe
 | `--background` | Start in the tray without opening the window. Used by the Windows sign-in entry. |
 | `--data-dir DIRECTORY` | Keep settings, recovery and logs in another folder. |
 | `--restore` | With GamePause not running and no game open, retry a pending restore once and show the result in a message box. |
+| `--hold-status`, `--hold-acquire`, `--hold-renew`, `--hold-release` | For scripts: see or request a pause while GamePause runs. See [Shared hold interface](HOLD-INTERFACE.md). |
 
 `status.json` in the data folder holds the last reported state, including `provider_outcomes`, for bug reports. There is no separate command-line program in the download; the `--status` and `--games` scripting commands of 2.0 were removed in 2.1.0. Developers can still build a console variant for tests and diagnostics, see [Development](DEVELOPMENT.md).
 
@@ -102,9 +103,30 @@ For local AI servers without their own integration, such as llama.cpp's `llama-s
 
 **Test round-trip** does not cover these apps.
 
+## Other programs that need the GPU
+
+A program such as an image or video renderer can ask GamePause to keep AI paused while it works, and can check whether AI is paused. GamePause shows the program's name while it holds AI. **Resume AI** ends its hold. See [Shared hold interface](HOLD-INTERFACE.md).
+
 ## Custom engines
 
-Under **Advanced > Custom engines**, you can configure up to eight local inference servers that you start with your own `.bat`, `.cmd`, `.ps1` or `.exe` launcher.
+Under **Advanced > Custom engines**, you can configure up to eight local inference servers that you start with your own `.bat`, `.cmd`, `.ps1` or `.exe` launcher, or a Basalt server that GamePause controls through its API.
+
+### Basalt 0.10 or later
+
+Choose **Add engine... > Add Basalt 0.10+ (API hold, recommended)**, enter the server's local address and its API key, choose **Set**, enable the profile and save. GamePause needs no program path or script, because it never stops or starts the process.
+
+- When a game starts, the server unloads its model and refuses new requests. Requests it already accepted may finish first. Until they do, GamePause shows **Draining** with the number of running and queued requests, and does not report AI as paused. After 60 seconds it stops waiting and asks you to choose **Pause AI** again.
+- After the game, GamePause releases the server. A server with one model loads it again before it answers, also if the model was not loaded when the game started. A server with several models loads each one with the next request for it.
+- If the server restarts or its hold is released during the game, GamePause records a protection gap and pauses it again. It never wakes a server process that it did not pause.
+- If something else had already paused the server, GamePause leaves it alone and says so.
+- A server that is not running when the game starts is not held if you start it during that game.
+- The key is encrypted for your Windows account. If your server has no API key, enter any text; such a server ignores it.
+- Use the address of Basalt itself, not of a proxy in front of it. The same address must answer both `/v1/status` and `/pause`, so a server that splits them with `--web-port` is not supported.
+- While GamePause waits for a reload, up to 120 seconds or the longer configured limit, other AI actions wait too.
+
+Use **Add older Basalt (process stop)** only for versions before 0.10. It follows the rules below.
+
+### Engines that are stopped and restarted
 
 - **Exact executable identity**: select the actual GPU engine `.exe` (never `cmd.exe`, `powershell.exe`, `python.exe`, `wsl.exe` or a shared host). Each enabled custom engine and Other AI app must use a distinct executable path and non-overlapping local endpoint.
 - **Supported launchers**: direct, synchronous, non-elevated local scripts or `.exe` files that set any needed environment variables and arguments themselves. Restart loops, `start`/detached launchers, Windows services, elevated processes and WSL/Docker servers are not supported.

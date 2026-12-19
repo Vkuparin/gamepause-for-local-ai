@@ -68,6 +68,7 @@ The dashboard orders LM Studio, Ollama, Hermes, then Other AI apps, and measures
 | `ollama_contract.rs` | Bounded evidence, validated typed candidates and limited wire construction |
 | `process_session.rs` | Generic process provider: stop/relaunch adapter, per-user sealed start commands and Win32 process control |
 | `custom_engine.rs` | Custom inference engines: typed profile, pure structural validation, preset templates, exact-identity process boundary, script launcher replay, bounded read-only HTTP probes, checkpointed adapter, read-only configuration check and allowlist diagnostic summary |
+| `shared_hold.rs` | Interface for other programs: status, owner-bound holds, their persistence and the script client |
 | `ollama_expiry.rs` | Frozen-remaining and legacy absolute-deadline policies, persisted evidence validation and expiry outcomes |
 | `ollama_session.rs` | Typed coordinator adapter and bounded loopback HTTP; absent-service capture |
 | `engine.rs` | Session state machine, journal, grace period, retries and interruption |
@@ -92,8 +93,9 @@ The larger modules are a root file plus private children in a directory of the s
 | `engine.rs` (state machine and policy) | `provider_work` (pause/restore unit loops, continuation), `verification` (round-trip test) |
 | `lmstudio.rs` (`Backend` contract, `LMStudio` client) | `command`, `websocket`, `snapshot`, `identity`, `loadout`, `diagnostics` |
 | `discovery.rs` (`Game`, `Discovery` refresh and retained inventories) | `launchers`, `metadata`, `registry`, `paths` |
+| `shared_hold.rs` (requests, registry, persistence, client) | `pipe` (Win32 named pipe transport) |
 | `process_session.rs` (snapshot and adapter) | `native` (Win32 process control), `sealing` (DPAPI) |
-| `custom_engine.rs` (profile facade and re-exports) | `config` (profile types and validators), `presets` (pure templates), `launch` (launcher replay: plan construction, exact command shapes, path validation, read-only evidence with CNG SHA-256), `target` (process boundary: observation, capture, stop dispatch, confirmation), `native` (Windows implementation of the injectable OS seam and the launcher resolver), `probe` (bounded read-only HTTP busy/readiness probes), `session` (checkpointed coordinator adapter and crash reconciliation), `check` (read-only profile check and allowlisted clipboard DTO) |
+| `custom_engine.rs` (profile facade and re-exports) | `config` (profile types and validators), `presets` (pure templates), `basalt_api` (typed client for Basalt's hold API), `hold` (checkpointed adapter for API holds), `launch` (launcher replay: plan construction, exact command shapes, path validation, read-only evidence with CNG SHA-256), `target` (process boundary: observation, capture, stop dispatch, confirmation), `native` (Windows implementation of the injectable OS seam and the launcher resolver), `probe` (bounded read-only HTTP busy/readiness probes), `session` (checkpointed coordinator adapter and crash reconciliation), `check` (read-only profile check and allowlisted clipboard DTO) |
 | `tray.rs` (window callback, menu session, timer) | `icons`, `notifications`, `shell` |
 
 Unit tests of the larger modules live in `<module>/tests.rs` and keep their `module::tests::name` paths. Subprocess fixtures are invoked by exact name (`lmstudio::tests::command_descendant_fixture`, `lmstudio::tests::command_output_fixture`, `ownership::tests::child_claim_fixture`, `custom_engine::tests::fixture_child`), so keep them directly in that file. The custom-engine launcher fixtures compile their own tiny stand-in engine with the repo's `rustc` instead of copying the test binary, because they need exact exit codes and working-directory records. `engine` and `diagnostics` tests borrow `ollama_session::tests::http_server`.
@@ -211,6 +213,24 @@ Multi-process engine trees (verified on Windows Basalt v0.7.0, where a root `bas
 - Listener verification (`pid_in_tree`, `Probe::busy_in_tree`, `Probe::ready_in_tree`) accepts a listener owned by the root or a verified descendant in its tree, and refuses any port owned outside the tree as a generic listener conflict.
 - Under `StopMethod::Terminate`, live descendants are refused by default (`stop_descendants: false`). Opting into `stop_descendants: true` journals the verified descendants (`captured_descendants`) before dispatch, terminates descendants leaf-to-root before the root, verifies all captured descendants and the listener are gone in `VerifyStop`, and halts cleanly (`ManualRetryRequired`) if an external restart spawns a new instance during pause.
 - The Basalt preset remains labeled `Experimental` (force-only tree stop validated live on Windows Basalt v0.7.0; see [VALIDATION.md](VALIDATION.md)) and prefills only the live-observed v0.7.0 read-only probes (`/v1/status` `concurrency.running`/`concurrency.queued` and `/health` HTTP 200) while leaving `stop`, `stop_descendants`, acknowledgments, and `enabled` off.
+
+### Basalt API holds
+
+`StopMethod::BasaltApi` selects a second adapter for `Kind::Custom`: `custom_engine::hold` with the payload `Payload::Basalt(HoldSnapshot)` and the binding `hold_binding(id)` (`SupportedFields`). `custom_engine::basalt_api` is its HTTP client. `CustomRuntime` keeps these adapters in their own map. The adapter's only operating-system seam, `HoldOs`, answers who listens on a port and whether a process is gone, so no code path leads from it to a process stop or launch. Keep it that way.
+
+- `plan` reads the server and checkpoints `PauseIntent` or `WakeIntent` with the targeted identity. `execute` sends the request and verifies it through `/health` and `/v1/status`. HTTP 200 alone is never evidence.
+- Identity is `started`. On a server with several models the top-level value follows the model being shown, so the captured value may also match any `models[].created`.
+- `Engine::watch_holds` checks each completed hold once per tick during a pause. A lost hold is written to the journal before the same tick pauses again.
+- `provider::Draining` carries the text for a server that closed admission but is still busy. It also downcasts to `InferenceBusy`. `Runtime::retry_delay` lets an adapter choose its own pace.
+- Tests use `custom_engine::fake_basalt`. Never point a test at a real server.
+
+### Shared hold interface
+
+`shared_hold` serves [other programs](HOLD-INTERFACE.md) on its own thread. That thread only touches `Registry`; it never reaches the engine or a provider. `Engine::notice_holds` reads the registry at the start of a step, `paused_by_hand` joins external holds with the manual pause, and `restore_checked` stops between units when a hold appears. `Engine::publish_holds` runs at the end of a tick. `paused` is reported only when that tick had seen the newest hold, and `set_activity` withdraws it as soon as a restore begins. Holds are saved in `holds.json` (version 1) before they count; an unknown format turns the interface off and leaves the file unchanged.
+
+### `status.json`
+
+`external_holds` (names or `null`) and `hold_interface` (`{version, pipe}` or `null`) are additive keys. The pipe name contains the Windows user's SID.
 
 External supervisors that manage their own engines are normal neighbours: they do not need a Custom profile and coordinate by reading `%LOCALAPPDATA%\GamePause\status.json`. The existing top-level keys (`version`, `implementation`, `mode`, `automation_enabled`, `message`, `active_games`, `installed_locations`, `detection_disabled`, `manual_pause`, `last_error`, `discovery_errors`, `inaccessible_processes`, `recovery_pending`, `provider_outcomes`) form a stable contract built by `app::status_payload`. `pending_providers` (`[{id, kind, pause_complete, restore_complete}]`) is an additive, secret-free array derived directly from durable recovery so consumers can see per-provider recovery (including custom engines) immediately on startup and in observation mode before the first coordinator tick.
 

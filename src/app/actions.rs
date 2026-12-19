@@ -115,6 +115,7 @@ pub(super) fn apply_action_detected(
         }
         Action::Resume => {
             engine.manual_pause = false;
+            engine.release_holds();
         }
         Action::Restore => manual_restore(engine, games, now, state, detection)?,
         Action::ReplaceLMLoadout(offer) => {
@@ -159,7 +160,7 @@ pub(super) fn apply_action_detected(
             return Ok(true);
         }
         Action::Refresh => return Ok(true),
-        Action::Quit | Action::PowerChanged => (),
+        Action::Quit | Action::PowerChanged | Action::HoldsChanged => (),
     }
     Ok(false)
 }
@@ -228,6 +229,7 @@ fn manual_restore(
         return Ok(());
     }
     engine.manual_pause = false;
+    engine.release_holds();
     let mut guard = recovery_scanner(&engine.config)?;
     let guard_games = recovery_games(engine, games);
     let config = engine.config.clone();
@@ -623,7 +625,7 @@ fn core_allowed(
         detection_ready: ready && !engine.disabled && current.is_some(),
         gaming: current.as_ref().is_some_and(GameEvidence::gaming),
         pending: engine.pending(),
-        manual_hold: engine.manual_pause,
+        manual_hold: engine.paused_by_hand(),
         gameplay_restore: false,
         coexistence: engine.gameplay.active(),
     };

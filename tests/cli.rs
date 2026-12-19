@@ -323,6 +323,34 @@ fn corrupt_recovery_and_observation_refuse_verification() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("Observe mode"));
 }
 #[test]
+fn hold_commands_answer_scripts_without_a_message_box() {
+    for program in [
+        env!("CARGO_BIN_EXE_GamePauseCLI"),
+        env!("CARGO_BIN_EXE_GamePause"),
+    ] {
+        for args in [
+            &["--hold-release"][..],
+            &["--hold-status", "--ttl", "60"],
+            &["--hold-acquire", "Test", "--wait", "soon"],
+            &["--hold-everything"],
+        ] {
+            let output = Command::new(program)
+                .creation_flags(0x08000000)
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{args:?}");
+            let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(reply["ok"], false);
+            assert!(
+                reply["message"]
+                    .as_str()
+                    .is_some_and(|text| !text.is_empty())
+            );
+        }
+    }
+}
+#[test]
 fn conflicting_cli_modes_are_rejected() {
     assert!(
         !Fixture::new()
