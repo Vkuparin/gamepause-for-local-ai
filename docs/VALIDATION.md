@@ -1,5 +1,17 @@
 # Validation
 
+## Tested versions
+
+| AI app | Version | Notes |
+|---|---|---|
+| LM Studio | 0.4.25 | Full restore uses LM Studio's internal protocol, so a newer version can need a GamePause update. |
+| Ollama | 0.35.1, 0.40.0, 0.40.3 | One local GGUF model per run. Desktop shutdown/restart tested with 0.40.3 only. Embedding, vision and multi-model sessions have automated coverage only. |
+| llama.cpp, KoboldCpp | none yet | Stop and restart was tested with stand-in programs. |
+| Basalt 0.10 or later | None tested live | Pause and release through Basalt's own API, tested only with a stand-in server that follows the 0.10.0 API. |
+| Hermes managed runtime | llama.cpp b11370, CUDA | Native pause/start and Qwen3.8-27B-UD-Q4_K_M replay passed; live context and saved preferences matched. No broader Hermes release range claimed. |
+
+Using another version? **Advanced > Diagnostics** shows what GamePause can see, and a [report](https://github.com/Vkuparin/gamepause-for-local-ai/issues) with that output helps extend this table.
+
 ## Basalt API holds and the shared hold interface - 2026-12-19
 
 **Not exercised live.** No real Basalt server, GPU, game or model was used. The API contract was read from Basalt 0.10.0's documentation and source and reproduced by an in-process HTTP server (`custom_engine/fake_basalt.rs`).
