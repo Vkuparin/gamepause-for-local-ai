@@ -2,7 +2,16 @@
 
 ## Gather diagnostics
 
-Open **Advanced > Diagnostics** and choose **Check enabled providers** for read-only evidence about LM Studio, Ollama, Hermes and other AI apps. **Activity** shows recent state changes and can load the recent worker log. **Advanced > Recovery > Test round-trip...** runs a live pause and restore on request.
+Open **Advanced > Diagnostics** and choose **Check enabled providers** for read-only evidence about LM Studio, Ollama, Hermes, Basalt and other AI apps. **Activity** shows recent state changes and can load the recent worker log. **Advanced > Recovery > Test round-trip...** runs a live pause and restore on request.
+
+## Basalt
+
+Open **Advanced > Basalt** and choose **Check configuration**.
+
+- **Not running** while the server is up means nothing listens on the saved address. Compare it with the address Basalt was started with.
+- A refused key means the saved key is not the server's. Enter it again and save.
+- A missing hold API or a version message means the server is older than 0.10, or the address belongs to a proxy. Use Basalt's own address.
+- **Held by another controller** means something else paused the server before GamePause did. Release it there; GamePause will not.
 
 ## Hermes local models
 

@@ -9,7 +9,7 @@
 - **Interface** (`shared_hold::tests`): token ownership, request limits, expiry, process-bound holds, persistence, and the real named pipe with parallel and stalled clients.
 - **Whole program**: a headless development build with a private data folder and a stand-in server paused it for a command-line hold, reported `paused`, and released it.
 
-**Still to verify live**: memory actually freed by a real server, reload time, draining of a real generation, a real restart during a game, several loaded models, the dashboard page on a physical display, and programs other than the bundled client. Sleep and wake with a hold in place is also untested.
+**Still to verify live**: memory actually freed by a real server, reload time, draining of a real generation, a real restart during a game, several loaded models, the Basalt page, which has only been rendered off-screen, on a physical display, and programs other than the bundled client. Sleep and wake with a hold in place is also untested.
 
 ## Custom engines & Basalt v0.7.0 live acceptance - 2026-12-07
 

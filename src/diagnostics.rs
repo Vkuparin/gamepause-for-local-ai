@@ -80,6 +80,20 @@ fn untested_lm(folder: &Path, error: Option<String>) -> Value {
         "ws_protocol":{"ok":null},"data_dir":{"path":folder.to_string_lossy(),
         "writable":crate::lmstudio::data_dir_writable(folder)},"read_only":true})
 }
+/// The same single read-only request as **Check configuration**.
+fn basalt(id: &str, profile: &crate::custom_engine::CustomProfile) -> Value {
+    let report = crate::custom_engine::check_profile(
+        &mut crate::custom_engine::WindowsEngineOs,
+        id,
+        0,
+        profile,
+    );
+    if report.ok {
+        json!({"ok":true,"state":report.target_state,"summary":report.summary})
+    } else {
+        json!({"ok":false,"error":report.summary})
+    }
+}
 /// Preserve legacy LM Studio fields and add independent provider evidence.
 /// This does not load, migrate or modify configuration or recovery journals.
 pub fn doctor(config: &Config, folder: &Path) -> Value {
@@ -125,7 +139,8 @@ pub fn doctor(config: &Config, folder: &Path) -> Value {
                         "executable":crate::process_session::file_name(&app.path),
                         "relaunch":app.relaunch})).collect::<Vec<_>>(),
                     "detail":"Untested with the real tools. Stops the chosen executables and relaunches them with the recorded command line and folder; environment variables and in-flight work are not preserved."}),
-                Provider::Custom { profile, .. } if profile.holds_through_api() => json!({
+                Provider::Custom { id, profile, .. } if profile.holds_through_api() => json!({
+                    "server": basalt(id, profile),
                     "name": profile.name,
                     "preset": profile.preset,
                     "control": "basalt_api",
@@ -246,6 +261,7 @@ pub fn render(shared: &crate::app::Shared) -> String {
         let fields: &[&str] = match provider {
             Provider::LMStudio { .. } => &["cli_version", "server", "loaded_models", "ws_protocol"],
             Provider::Ollama { .. } => &["version", "inventory"],
+            Provider::Custom { .. } if provider.api_hold().is_some() => &["server"],
             Provider::Process { .. } | Provider::Custom { .. } => &[],
             Provider::Hermes { .. } => &["runtime"],
         };
@@ -264,7 +280,10 @@ pub fn render(shared: &crate::app::Shared) -> String {
                         "{} models observed",
                         probe["value"].as_array().map_or(0, Vec::len)
                     ),
-                    "server" => format!("running={}", probe["value"]["running"]),
+                    "server" => match probe["summary"].as_str() {
+                        Some(summary) => summary.into(),
+                        None => format!("running={}", probe["value"]["running"]),
+                    },
                     "runtime" => format!(
                         "running={}, enabled={}, resident models={}, native control={}",
                         probe["value"]["running"],

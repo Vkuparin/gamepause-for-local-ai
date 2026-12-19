@@ -89,7 +89,7 @@ The larger modules are a root file plus private children in a directory of the s
 | Root | Children |
 |---|---|
 | `app.rs` (entry point, `run` watcher loop, restore helpers, log facade) | `shared` (published state, actions, tracked requests), `actions` (control-thread action dispatch and its handlers), `detection` (scan input/frame, native scan, fresh guard), `logging` (daily/size rotation and retention) |
-| `dashboard.rs` (`Dashboard` state, frame loop, page layout) | `bridge` (UI thread and mailbox), `view_data` and `game_rules` (pure), `chrome`, `games`, `settings`, `custom_engines`, `dialogs`, `activity` (one part of the window each), `native` (Win32 window helpers) |
+| `dashboard.rs` (`Dashboard` state, frame loop, page layout) | `bridge` (UI thread and mailbox), `view_data` and `game_rules` (pure), `chrome`, `games`, `settings`, `basalt` (the only editor for API holds), `custom_engines`, `dialogs`, `activity` (one part of the window each), `native` (Win32 window helpers) |
 | `engine.rs` (state machine and policy) | `provider_work` (pause/restore unit loops, continuation), `verification` (round-trip test) |
 | `lmstudio.rs` (`Backend` contract, `LMStudio` client) | `command`, `websocket`, `snapshot`, `identity`, `loadout`, `diagnostics` |
 | `discovery.rs` (`Game`, `Discovery` refresh and retained inventories) | `launchers`, `metadata`, `registry`, `paths` |
@@ -222,6 +222,9 @@ Multi-process engine trees (verified on Windows Basalt v0.7.0, where a root `bas
 - Identity is `started`. On a server with several models the top-level value follows the model being shown, so the captured value may also match any `models[].created`.
 - `Engine::watch_holds` checks each completed hold once per tick during a pause. A lost hold is written to the journal before the same tick pauses again.
 - `provider::Draining` carries the text for a server that closed admission but is still busy. It also downcasts to `InferenceBusy`. `Runtime::retry_delay` lets an adapter choose its own pace.
+- `dashboard/basalt.rs` edits these profiles; the Custom engines page leaves them out. A typed key is sealed by `save_bar` just before the draft is saved.
+- `Shared.basalt_listening` holds the provider IDs whose port had a listener at the last scan (`Config::api_hold_ports`). It drives **Ready** and **Not running** without contacting the server.
+- `verify_round_trip` runs `verify_hold` for every enabled server, after the main providers.
 - Tests use `custom_engine::fake_basalt`. Never point a test at a real server.
 
 ### Shared hold interface

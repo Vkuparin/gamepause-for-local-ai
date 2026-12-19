@@ -247,6 +247,12 @@ pub(super) fn provider_status(s: &Shared) -> Vec<(String, &'static str, Tone)> {
             })
             .collect();
 
+    // Basalt stands with the main providers, before other apps and engines.
+    let mut main = rows
+        .iter()
+        .position(|row| row.0 == format!("{}:", Kind::Process.name()))
+        .unwrap_or(rows.len());
+
     // Custom engines are iterated by provider ID, never find-first-by-kind,
     // and use factual process-lifecycle wording (never model-unload/VRAM claims).
     for provider in s
@@ -263,11 +269,21 @@ pub(super) fn provider_status(s: &Shared) -> Vec<(String, &'static str, Tone)> {
         let note = report.map_or("", |r| r.note.as_str());
         let absent = note.contains("not running at capture");
         let process_only = note.contains("process-verified");
-        let api_hold = matches!(provider, crate::config::Provider::Custom { profile, .. }
-            if profile.holds_through_api());
+        let api_hold = provider.api_hold().is_some();
+        let listening = s.basalt_listening.contains(provider.id());
         let (text, tone) = match (state, activity) {
             (Some(State::Deferred), _) if api_hold => ("Draining", Tone::Busy),
             (Some(State::Restoring), _) if api_hold => ("Releasing", Tone::Busy),
+            (
+                None | Some(State::Restored),
+                Activity::Capturing | Activity::WaitingForInference | Activity::Unloading,
+            ) if api_hold => ("Pausing", Tone::Busy),
+            (None | Some(State::Paused), Activity::Restoring) if api_hold => {
+                ("Releasing", Tone::Busy)
+            }
+            (Some(State::Restored), Activity::Watching) if api_hold && !listening => {
+                ("Not running", Tone::Neutral)
+            }
             (Some(State::Paused | State::Restored), _) if api_hold => {
                 if note.contains("not running") {
                     ("Not running", Tone::Neutral)
@@ -292,9 +308,20 @@ pub(super) fn provider_status(s: &Shared) -> Vec<(String, &'static str, Tone)> {
             (_, Activity::Unknown | Activity::DetectionUnavailable) => {
                 ("Waiting for game detection", Tone::Neutral)
             }
+            // "Ready" means something answers at the address, not who.
+            (None | Some(State::Uncaptured), _) if api_hold && listening => {
+                ("Ready", Tone::Success)
+            }
+            (None | Some(State::Uncaptured), _) if api_hold => ("Not running", Tone::Neutral),
             (None | Some(State::Uncaptured), _) => ("Not checked", Tone::Neutral),
         };
-        rows.push((format!("{}:", provider.display_name()), text, tone));
+        let row = (format!("{}:", provider.display_name()), text, tone);
+        if api_hold {
+            rows.insert(main, row);
+            main += 1;
+        } else {
+            rows.push(row);
+        }
     }
     rows
 }

@@ -142,6 +142,13 @@ impl Provider {
             | Self::Custom { id, .. } => id,
         }
     }
+    /// The profile of a server held through its own API.
+    pub fn api_hold(&self) -> Option<&crate::custom_engine::CustomProfile> {
+        match self {
+            Self::Custom { profile, .. } if profile.holds_through_api() => Some(profile),
+            _ => None,
+        }
+    }
     pub fn enabled(&self) -> bool {
         match self {
             Self::LMStudio { enabled, .. }
@@ -306,6 +313,18 @@ impl Config {
         self.providers
             .iter()
             .any(|provider| provider.kind() == crate::provider::Kind::Ollama && provider.enabled())
+    }
+    /// Enabled servers held through their own API, as (id, local port).
+    pub fn api_hold_ports(&self) -> Vec<(String, u16)> {
+        self.providers
+            .iter()
+            .filter(|provider| provider.enabled())
+            .filter_map(|provider| {
+                let address = &provider.api_hold()?.endpoint.as_ref()?.address;
+                let port = address.rsplit_once(':')?.1.trim().parse().ok()?;
+                Some((provider.id().to_owned(), port))
+            })
+            .collect()
     }
     pub fn hermes_enabled(&self) -> bool {
         self.providers

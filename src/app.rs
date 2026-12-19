@@ -177,7 +177,7 @@ pub fn main(console: bool) -> Result<()> {
     }
     if args.help {
         println!(
-            "GamePause for Local AI: pauses local AI for games\n--background --data-dir PATH --restore\nDevelopment and diagnostics: --headless --active --observe --duration SECONDS --doctor --discover --verify\nFor other programs that need the GPU, while GamePause runs: --hold-status, --hold-acquire NAME [--ttl SECONDS] [--reason TEXT] [--pid PID] [--wait SECONDS], --hold-renew TOKEN [--ttl SECONDS], --hold-release TOKEN\nDefault: automatic pausing with a native dashboard. --background starts in the tray. --observe is a diagnostic override. --verify pauses/restores enabled LM Studio, Ollama and Hermes providers, using durable recovery; close games and the GUI first. --doctor never starts/stops the server or unloads models. --restore retries a pending restore when GamePause is not running and reports the result. Ollama is used when it is running and ignored when it is not; turn it off in Advanced settings or its enabled config field. Tested with Ollama 0.35.1 and 0.40.0. Local GGUF completion models are restored with their identity, context and the keep-alive time left at pause; other local models are unloaded without reload; full load options and conversations are not preserved."
+            "GamePause for Local AI: pauses local AI for games\n--background --data-dir PATH --restore\nDevelopment and diagnostics: --headless --active --observe --duration SECONDS --doctor --discover --verify\nFor other programs that need the GPU, while GamePause runs: --hold-status, --hold-acquire NAME [--ttl SECONDS] [--reason TEXT] [--pid PID] [--wait SECONDS], --hold-renew TOKEN [--ttl SECONDS], --hold-release TOKEN\nDefault: automatic pausing with a native dashboard. --background starts in the tray. --observe is a diagnostic override. --verify pauses/restores enabled LM Studio, Ollama, Hermes and Basalt providers, using durable recovery; close games and the GUI first. --doctor never starts/stops the server or unloads models. --restore retries a pending restore when GamePause is not running and reports the result. Ollama is used when it is running and ignored when it is not; turn it off in Advanced settings or its enabled config field. Tested with Ollama 0.35.1 and 0.40.0. Local GGUF completion models are restored with their identity, context and the keep-alive time left at pause; other local models are unloaded without reload; full load options and conversations are not preserved."
         );
         return Ok(());
     }
@@ -343,6 +343,7 @@ pub fn main(console: bool) -> Result<()> {
         ollama_installed: ollama_installed(),
         hermes_installed: hermes_installed(&config),
         hermes_running: false,
+        basalt_listening: Default::default(),
         freed_bytes: 0,
         ask_prompt: vec![],
         suggestion: None,

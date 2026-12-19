@@ -76,7 +76,7 @@ impl Dashboard {
             Modal::Remove(..) => "Remove custom game?",
             Modal::Resume(..) => "Resume AI while a game is running?",
             Modal::Verify => "Test live pause and restore?",
-            Modal::VerifyCustomEngine { .. } => "Test custom engine pause and restore?",
+            Modal::VerifyCustomEngine { .. } => "Test pause and restore?",
             Modal::ReplaceLM(_) => "Replace loaded LM Studio models?",
             Modal::Help => "Keyboard and controls",
             Modal::Discard => "Discard unsaved settings?",
@@ -122,9 +122,7 @@ impl Dashboard {
                 Modal::Verify=> {ui.label("This live test captures settings, unloads models and restores them. It can interrupt current inference. Recovery safeguards and fresh game checks remain in force.");},
                 Modal::VerifyCustomEngine { name, id, .. }
                     if s.config.providers.iter().any(|provider| {
-                        provider.id() == id
-                            && matches!(provider, crate::config::Provider::Custom { profile, .. }
-                                if profile.holds_through_api())
+                        provider.id() == id && provider.api_hold().is_some()
                     }) =>
                 {
                     ui.label(format!(

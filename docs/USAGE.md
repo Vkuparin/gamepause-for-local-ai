@@ -40,7 +40,7 @@ Choose **Appearance** in **Advanced > General** for **Follow Windows**, **Light*
 - **Ignored:** re-enable games or saved path exclusions. Built-in launcher/helper exclusions remain automatic.
 - **Advanced > Detection > Refresh game list**: request discovery immediately. Feedback reports queued work, completion, no changes or errors after the discovery result arrives. Repeated requests share the pending refresh. Routine use does not require it.
 - **Automatically pause AI while gaming:** takes effect without restarting and is remembered. Turning it off does not discard captured models: an existing session waits for recognized games to exit, then restores normally.
-- **Advanced:** a saved page-visibility preference, initially off. Categories cover General, Detection, LM Studio, Ollama, Hermes, Recovery and Diagnostics. Settings include connection/delay fields, launcher roots and exclusions, read-only diagnostics, Test round-trip, logs/status folder and Windows startup. These tools are dashboard-only; the tray menu is the same whether Advanced is shown or not. Back to games leaves automation, providers and recovery unchanged.
+- **Advanced:** a saved page-visibility preference, initially off. Categories cover General, Detection, LM Studio, Ollama, Hermes, Basalt, Other apps, Custom engines, Recovery and Diagnostics. Settings include connection/delay fields, launcher roots and exclusions, read-only diagnostics, Test round-trip, logs/status folder and Windows startup. These tools are dashboard-only; the tray menu is the same whether Advanced is shown or not. Back to games leaves automation, providers and recovery unchanged.
 - **Quit:** stops the watcher and retains pending recovery. Closing the dashboard alone keeps monitoring running.
 
 Selected rows show their path and why they are recognized. Discovery and save errors appear in the window. A missing LM Studio connection retains models/recovery and is retried automatically.
@@ -107,13 +107,9 @@ For local AI servers without their own integration, such as llama.cpp's `llama-s
 
 A program such as an image or video renderer can ask GamePause to keep AI paused while it works, and can check whether AI is paused. GamePause shows the program's name while it holds AI. **Resume AI** ends its hold. See [Shared hold interface](HOLD-INTERFACE.md).
 
-## Custom engines
+## Basalt
 
-Under **Advanced > Custom engines**, you can configure up to eight local inference servers that you start with your own `.bat`, `.cmd`, `.ps1` or `.exe` launcher, or a Basalt server that GamePause controls through its API.
-
-### Basalt 0.10 or later
-
-Choose **Add engine... > Add Basalt 0.10+ (API hold, recommended)**, enter the server's local address and its API key, choose **Set**, enable the profile and save. GamePause needs no program path or script, because it never stops or starts the process.
+Under **Advanced > Basalt**, turn on **Pause Basalt**, enter the server's local address and its API key, and save. GamePause needs no program path or script, because it never stops or starts the process.
 
 - When a game starts, the server unloads its model and refuses new requests. Requests it already accepted may finish first. Until they do, GamePause shows **Draining** with the number of running and queued requests, and does not report AI as paused. After 60 seconds it stops waiting and asks you to choose **Pause AI** again.
 - After the game, GamePause releases the server. A server with one model loads it again before it answers, also if the model was not loaded when the game started. A server with several models loads each one with the next request for it.
@@ -123,6 +119,14 @@ Choose **Add engine... > Add Basalt 0.10+ (API hold, recommended)**, enter the s
 - The key is encrypted for your Windows account. If your server has no API key, enter any text; such a server ignores it.
 - Use the address of Basalt itself, not of a proxy in front of it. The same address must answer both `/v1/status` and `/pause`, so a server that splits them with `--web-port` is not supported.
 - While GamePause waits for a reload, up to 120 seconds or the longer configured limit, other AI actions wait too.
+
+While idle, the status card shows **Ready** when something listens on the server's address and **Not running** otherwise; GamePause does not contact the server for this. **Check configuration** sends one read-only request and reports the version and whether the key was accepted. **Test pause & restore...** runs a real pause and release of that server, and **Test round-trip** includes it. Several servers can be set up under **More options > Add another server**.
+
+If the server's key changes while AI is paused, enter the new key on the same page. GamePause needs it to release the server.
+
+## Custom engines
+
+Under **Advanced > Custom engines**, you can configure up to eight local inference servers that you start with your own `.bat`, `.cmd`, `.ps1` or `.exe` launcher. Basalt 0.10 or later has [its own page](#basalt).
 
 Use **Add older Basalt (process stop)** only for versions before 0.10. It follows the rules below.
 

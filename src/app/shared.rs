@@ -136,6 +136,9 @@ pub struct Shared {
     pub ollama_installed: bool,
     pub hermes_installed: bool,
     pub hermes_running: bool,
+    /// API-held servers, by provider ID, with something listening on their
+    /// address at the last accepted scan. They are not contacted while idle.
+    pub basalt_listening: std::collections::BTreeSet<String>,
     /// Approximate model memory released by the current pause; 0 if unknown.
     pub freed_bytes: u64,
     /// Running games whose rule is "ask" and that have not been answered.

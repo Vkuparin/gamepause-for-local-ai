@@ -406,6 +406,7 @@ fn all_pages_and_states_render_at_supported_sizes_and_dpi() {
                 SettingsPage::Hermes,
                 SettingsPage::LMStudio,
                 SettingsPage::Ollama,
+                SettingsPage::Basalt,
                 SettingsPage::Apps,
                 SettingsPage::Recovery,
                 SettingsPage::Diagnostics,
@@ -518,7 +519,11 @@ fn compact_provider_settings_fit_the_reported_window_without_expanding_details()
     let mut d = dashboard(state.clone());
     let ctx = Context::default();
     design::fonts(&ctx);
-    for page in [SettingsPage::Hermes, SettingsPage::Ollama] {
+    for page in [
+        SettingsPage::Hermes,
+        SettingsPage::Ollama,
+        SettingsPage::Basalt,
+    ] {
         d.settings_page = page;
         let mut height = 0.0;
         for _ in 0..2 {
@@ -550,7 +555,7 @@ fn compact_provider_settings_fit_the_reported_window_without_expanding_details()
 #[test]
 #[ignore = "opens an isolated renderer window for visual review"]
 fn ui_design_review_snapshots() {
-    const STAGES: usize = 19;
+    const STAGES: usize = 20;
     struct Review {
         d: Dashboard,
         stage: usize,
@@ -654,6 +659,14 @@ fn ui_design_review_snapshots() {
                     if self.stage == 18 {
                         s.config.appearance = crate::config::Appearance::Light;
                     }
+                }
+                19 => {
+                    s.config.advanced_settings_visible = true;
+                    s.config.providers.push(sample_api_hold("basalt-1"));
+                    s.basalt_listening.insert("basalt-1".into());
+                    s.activity = Activity::Watching;
+                    s.pending = false;
+                    self.d.settings_page = SettingsPage::Basalt;
                 }
                 17 => {
                     s.activity = Activity::Capturing;
@@ -969,35 +982,185 @@ fn api_holds_have_their_own_status_words_and_editor() {
         assert_eq!(row.1, expected);
     }
 
+    // Custom engines offers only engines that GamePause stops and restarts.
     let mut d = dashboard(state.clone());
     d.settings_page = SettingsPage::CustomEngines;
-    d.custom_editor.selected_id = Some("basalt-1".into());
     d.custom_editor.adding = true;
+    let shown = page_text(&mut d, &state, vec![]);
+    assert!(shown.contains("No custom engines configured."));
+    assert!(shown.contains("older Basalt (process stop)"));
+    assert!(!shown.contains("API hold"));
+
+    d.settings_page = SettingsPage::Basalt;
+    let shown = page_text(&mut d, &state, vec![]);
+    for expected in [
+        "Pause Basalt",
+        "Server address",
+        "API key",
+        "Check configuration",
+        "Test pause & restore",
+    ] {
+        assert!(shown.contains(expected), "{expected}");
+    }
+    for process_only in ["Startup script", "Stop method", "Engine program"] {
+        assert!(!shown.contains(process_only), "{process_only}");
+    }
+    assert!(!d.dirty);
+}
+/// The accessible content of the Advanced page after one frame with `events`.
+fn page_text(d: &mut Dashboard, state: &Shared, events: Vec<Event>) -> String {
     let ctx = Context::default();
     design::fonts(&ctx);
     ctx.enable_accesskit();
     let output = ctx.run(
         RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 2000.0))),
+            events,
             ..Default::default()
         },
         |ctx| {
             CentralPanel::default().show(ctx, |ui| {
                 d.advanced(
                     ui,
-                    &state,
+                    state,
                     design::Palette::for_mode(true, false, Look::Running),
                 );
             });
         },
     );
-    let shown = format!("{:?}", output.platform_output.accesskit_update);
-    assert!(shown.contains("API key"));
-    assert!(shown.contains("API hold, recommended"));
-    assert!(shown.contains("older Basalt (process stop)"));
-    for process_only in ["Startup script", "Stop method", "Engine program"] {
-        assert!(!shown.contains(process_only), "{process_only}");
+    format!("{:?}", output.platform_output.accesskit_update)
+}
+
+#[test]
+fn basalt_has_a_fixed_place_and_says_whether_it_is_running() {
+    let mut s = fixture();
+    s.activity = Activity::Watching;
+    s.active_mode = true;
+    s.discovery_ready = true;
+    s.detection_ok = true;
+    s.provider_statuses.clear();
+    s.hermes_installed = true;
+    for provider in &mut s.config.providers {
+        match provider {
+            crate::config::Provider::Hermes { enabled, .. } => *enabled = true,
+            crate::config::Provider::Process { apps, .. } => apps.push(crate::config::ProcessApp {
+                name: "Fixture server".into(),
+                path: r"D:\Fixture\server.exe".into(),
+                relaunch: true,
+            }),
+            _ => (),
+        }
     }
+    s.config.providers.push(sample_custom_provider(
+        "custom-1",
+        "Engine",
+        r"C:\AI\engine.exe",
+        true,
+    ));
+    let names = |s: &Shared| {
+        provider_status(s)
+            .into_iter()
+            .map(|row| row.0)
+            .collect::<Vec<_>>()
+    };
+    assert!(!names(&s).contains(&"Basalt:".to_owned()));
+    s.config.providers.push(sample_api_hold("basalt-1"));
+    let rows = names(&s);
+    let at = |name: &str| rows.iter().position(|row| row == name).unwrap();
+    assert_eq!(at("Basalt:"), at("Hermes:") + 1);
+    assert_eq!(at("Other AI apps:"), at("Basalt:") + 1);
+    assert_eq!(at("Engine:"), at("Other AI apps:") + 1);
+
+    let basalt = |s: &Shared| {
+        provider_status(s)
+            .into_iter()
+            .find(|row| row.0 == "Basalt:")
+            .unwrap()
+            .1
+    };
+    assert_eq!(basalt(&s), "Not running");
+    let summary = |s: &Shared| crate::presentation::summarize(s).provider;
+    assert!(summary(&s).contains("Basalt: not running; nothing to pause."));
+    s.basalt_listening.insert("basalt-1".into());
+    assert_eq!(basalt(&s), "Ready");
+    assert!(summary(&s).contains("Basalt: ready to pause."));
+    s.activity = Activity::Capturing;
+    assert_eq!(basalt(&s), "Pausing");
+    s.activity = Activity::DetectionUnavailable;
+    assert_eq!(basalt(&s), "Waiting for game detection");
+}
+
+#[test]
+fn the_first_basalt_server_is_set_up_by_typing_and_its_key_is_sealed_on_save() {
+    let mut state = fixture();
+    state.config.advanced_settings_visible = true;
+    let before = state.config.providers.len();
+    let mut d = dashboard(state.clone());
+    d.settings_page = SettingsPage::Basalt;
+    let ctx = Context::default();
+    design::fonts(&ctx);
+    let frame = |d: &mut Dashboard, events: Vec<Event>| {
+        let mut key = None;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 2000.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    d.advanced(
+                        ui,
+                        &state,
+                        design::Palette::for_mode(true, false, Look::Running),
+                    );
+                });
+                key = ctx.memory(|memory| memory.focused());
+            },
+        );
+        key
+    };
+    frame(&mut d, vec![]);
+    assert_eq!(d.edit_config.providers.len(), before);
+    assert!(!d.dirty);
+
+    // Tab through the page until typing lands in the key field.
+    let tab = Event::Key {
+        key: Key::Tab,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    for _ in 0..40 {
+        frame(&mut d, vec![tab.clone()]);
+        frame(&mut d, vec![Event::Text("k".into())]);
+        if d.basalt_editor.has_typed_key() {
+            break;
+        }
+        d.discard_draft(&state);
+    }
+    assert!(d.basalt_editor.has_typed_key() && d.dirty);
+    let drafted = d.edit_config.providers.last().unwrap().clone();
+    assert_eq!(drafted.id(), "basalt-1");
+    assert!(drafted.enabled());
+    let sealed = |provider: &crate::config::Provider| {
+        provider
+            .api_hold()
+            .unwrap()
+            .endpoint
+            .as_ref()
+            .unwrap()
+            .sealed_bearer
+            .clone()
+    };
+    assert_eq!(sealed(&drafted), None);
+
+    d.seal_basalt_key().unwrap();
+    assert!(!d.basalt_editor.has_typed_key());
+    let saved = d.edit_config.providers.last().unwrap();
+    assert!(sealed(saved).is_some_and(|sealed| sealed.len() > 32));
+    d.edit_config.validate().unwrap();
 }
 
 #[test]

@@ -511,7 +511,7 @@ fn preset_templates_are_pure_and_incomplete() {
     assert_eq!(templates.len(), 3);
     assert_eq!(templates[0].preset, Preset::Generic);
     assert_eq!(templates[1].preset, Preset::Basalt);
-    assert!(templates[1].api_hold && templates[1].label.contains("recommended"));
+    assert!(templates[1].api_hold && !templates[2].api_hold);
     assert_eq!(templates[2], PresetTemplate::basalt());
 
     // Basalt 0.10+: only the API key is missing, and no process detail exists.

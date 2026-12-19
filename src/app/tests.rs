@@ -148,6 +148,7 @@ fn background_detection_publishes_during_control_and_rejects_old_settings() {
         lm_running: true,
         ollama_running: false,
         hermes_running: false,
+        basalt_listening: Default::default(),
         running_apps: vec![],
     };
     state.lock().unwrap().activity = Activity::Restoring;
@@ -213,6 +214,7 @@ fn power_change_during_fresh_detection_cannot_authorize_control() {
                 lm_running: false,
                 ollama_running: false,
                 hermes_running: false,
+                basalt_listening: Default::default(),
                 running_apps: vec![],
             })
         },

@@ -10,6 +10,7 @@ use crate::{
     processes::{ActiveGame, RunningApp, Scanner},
 };
 use anyhow::{Result, bail};
+use std::collections::BTreeSet;
 use std::{sync::Arc, time::Duration};
 pub(super) fn approved_ask(game: &ActiveGame, approved: &[ActiveGame]) -> bool {
     approved.iter().any(|allowed| {
@@ -88,7 +89,21 @@ pub(super) struct DetectionFrame {
     pub(super) lm_running: bool,
     pub(super) ollama_running: bool,
     pub(super) hermes_running: bool,
+    pub(super) basalt_listening: BTreeSet<String>,
     pub(super) running_apps: Vec<RunningApp>,
+}
+/// Which enabled API-held servers have a listener on their address. Windows'
+/// own table answers that; the servers are not contacted.
+fn listening(config: &Config) -> BTreeSet<String> {
+    config
+        .api_hold_ports()
+        .into_iter()
+        .filter(|(_, port)| {
+            crate::process_session::native::listener_owners(*port)
+                .is_ok_and(|owners| !owners.is_empty())
+        })
+        .map(|(id, _)| id)
+        .collect()
 }
 /// Scans a fullscreen program must lead before it is suggested.
 const SUGGEST_AFTER_SCANS: u32 = 5;
@@ -206,6 +221,7 @@ impl NativeDetection {
             lm_running: self.scanner.lmstudio_running(),
             ollama_running: self.scanner.ollama_running(),
             hermes_running: self.scanner.hermes_running(),
+            basalt_listening: listening(&input.config),
             running_apps: if crate::dashboard::needs_running_apps() {
                 self.scanner.running_apps()
             } else {
@@ -235,6 +251,7 @@ pub(super) fn publish_detection(
                 shared.lm_running = frame.lm_running;
                 shared.ollama_running = frame.ollama_running;
                 shared.hermes_running = frame.hermes_running;
+                shared.basalt_listening = frame.basalt_listening.clone();
                 if !shared.detection_ok {
                     shared.restore_offer = None;
                     shared.coexistence = false;

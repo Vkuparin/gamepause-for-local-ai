@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Basalt has its own page under **Advanced > Basalt**, beside LM Studio, Ollama and Hermes. Turn it on, enter the server's address and API key, and save; the key is encrypted when you save. Servers set up in 2.8.0 appear there unchanged. **Custom engines** now lists only engines that GamePause stops and restarts.
+- The status card shows Basalt after Hermes, with **Ready** or **Not running** while idle. GamePause reads that from Windows' list of listening ports and does not contact the server.
+- **Test round-trip** and **Check enabled providers** now include Basalt.
+- A new API key can be saved while a pause is in effect.
+
+Tested with a stand-in Basalt server and off-screen rendering, not with a real Basalt server or on a physical display.
+
 ## 2.8.0 - 2026-12-19
 
 - Control Basalt 0.10.0 or later through its own HTTP API. GamePause asks the running server to unload and refuse new requests, confirms that nothing is loaded, and releases it after the game. The process is never stopped or started, and a failed request never falls back to stopping it. Add it under **Advanced > Custom engines** with the server's address and API key. Stopping and restarting the Basalt process remains available as a separate choice for older versions.

@@ -149,6 +149,7 @@ impl Dashboard {
                     (SettingsPage::LMStudio, "LM Studio"),
                     (SettingsPage::Ollama, "Ollama"),
                     (SettingsPage::Hermes, "Hermes"),
+                    (SettingsPage::Basalt, "Basalt"),
                     (SettingsPage::Apps, "Other apps"),
                     (SettingsPage::CustomEngines, "Custom engines"),
                     (SettingsPage::Recovery, "Recovery"),
@@ -160,6 +161,7 @@ impl Dashboard {
                     {
                         if self.settings_page != page {
                             self.custom_editor.clear_sensitive();
+                            self.basalt_editor.clear_sensitive();
                         }
                         self.settings_page = page;
                         self.validation.clear();
@@ -261,6 +263,9 @@ impl Dashboard {
                         });
                         self.save_bar(ui,s,p);
                     },
+                    SettingsPage::Basalt=> {
+                        self.basalt_page(ui,s,p);
+                    },
                     SettingsPage::Apps=> {
                         ui.heading("Other AI apps");
                         ui.colored_label(p.accent,"Not yet tested with real AI tools such as llama.cpp or KoboldCpp.");
@@ -309,7 +314,7 @@ impl Dashboard {
                         self.save_bar(ui,s,p);
                         ui.add_space(design::GAP);
                         if ui.add_enabled(crate::ui_commands::verify_available(s),Button::new("Test round-trip...")).clicked(){self.modal=Some(Modal::Verify);}
-                        ui.colored_label(p.muted,"The test pauses and restores enabled LM Studio, Ollama and Hermes providers. It requires no running games or pending recovery.");
+                        ui.colored_label(p.muted,"The test pauses and restores enabled LM Studio, Ollama, Hermes and Basalt. It requires no running games or pending recovery.");
                     },
                     SettingsPage::Diagnostics=> {
                         ui.heading("Read-only diagnostics");
@@ -332,6 +337,7 @@ impl Dashboard {
         self.dirty = false;
         self.validation.clear();
         self.custom_editor.reset();
+        self.basalt_editor.reset();
     }
     pub(super) fn save_bar(&mut self, ui: &mut Ui, s: &Shared, p: Palette) {
         ui.add_space(design::GAP);
@@ -343,7 +349,10 @@ impl Dashboard {
                 )
                 .clicked()
             {
-                self.save(self.edit_config.clone(), true);
+                match self.seal_basalt_key() {
+                    Ok(()) => self.save(self.edit_config.clone(), true),
+                    Err(error) => self.validation = format!("{error:#}"),
+                }
                 if self.validation.is_empty() {
                     self.dirty = false;
                 }

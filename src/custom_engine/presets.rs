@@ -43,7 +43,7 @@ impl PresetTemplate {
             suggested_name: "Basalt",
             suggested_address: Some("127.0.0.1:8080"),
             api_hold: true,
-            label: "Add Basalt 0.10+ (API hold, recommended)",
+            label: "Add Basalt 0.10+ (API hold)",
         }
     }
     /// For Basalt versions without a usable hold API. Experimental (force-only tree stop validated live on Windows Basalt

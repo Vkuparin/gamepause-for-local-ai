@@ -33,8 +33,15 @@ impl<B: Backend> Engine<B> {
             let test_lm = self.config.lm_enabled() && !self.lm_missing && !self.lm_idle;
             let test_ollama = self.config.ollama_enabled();
             let test_hermes = self.config.hermes_enabled();
+            let servers = self
+                .config
+                .providers
+                .iter()
+                .filter(|provider| provider.enabled() && provider.api_hold().is_some())
+                .map(|provider| (provider.id().to_owned(), provider.display_name().to_owned()))
+                .collect::<Vec<_>>();
             if self.config.mode != "active"
-                || !(test_lm || test_ollama || test_hermes)
+                || !(test_lm || test_ollama || test_hermes || !servers.is_empty())
                 || self.disabled
                 || self.paused_by_hand()
                 || self.pending()
@@ -55,6 +62,9 @@ impl<B: Backend> Engine<B> {
                 }
                 if test_hermes {
                     self.verify_hermes(&mut steps, cancelled)?;
+                }
+                for (id, name) in &servers {
+                    self.verify_hold(id, name, &mut steps, cancelled)?;
                 }
                 return Ok(());
             }
@@ -136,6 +146,9 @@ impl<B: Backend> Engine<B> {
             }
             if test_hermes {
                 self.verify_hermes(&mut steps, cancelled)?;
+            }
+            for (id, name) in &servers {
+                self.verify_hold(id, name, &mut steps, cancelled)?;
             }
             Ok(())
         })();
@@ -270,6 +283,66 @@ impl<B: Backend> Engine<B> {
         });
         paused?;
         restored
+    }
+    /// One API-held server: pause with verified unload, then release. A server
+    /// that is not running has nothing to test; one that another controller
+    /// holds fails the test, because GamePause does not control it.
+    fn verify_hold(
+        &mut self,
+        id: &str,
+        name: &str,
+        steps: &mut Vec<VerifyStep>,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<()> {
+        use crate::custom_engine::HoldStage;
+        self.verify_scope = Some(super::VerifyScope::Custom(id.into()));
+        let paused = self.pause_scoped(cancelled, false);
+        let stage = self.recovery.as_ref().and_then(|journal| {
+            journal
+                .providers
+                .iter()
+                .find_map(|entry| match &entry.payload {
+                    crate::recovery::Payload::Basalt(hold) if entry.binding.id == id => {
+                        Some(hold.stage)
+                    }
+                    _ => None,
+                })
+        });
+        let foreign = stage == Some(HoldStage::Foreign);
+        let absent = stage == Some(HoldStage::Absent);
+        steps.push(VerifyStep {
+            name: format!("{id}-pause"),
+            ok: paused.is_ok() && !foreign,
+            detail: match &paused {
+                Err(error) => format!("{error:#}"),
+                Ok(()) if foreign => {
+                    format!("Another controller already holds {name}; it was left alone")
+                }
+                Ok(()) if absent => format!("{name} is not running; nothing to test"),
+                Ok(()) => format!("{name} reports paused with nothing loaded"),
+            },
+        });
+        let restored = self.restore_checked(cancelled, false).and_then(|()| {
+            if self.pending() {
+                bail!("{name} recovery is still pending");
+            }
+            Ok(())
+        });
+        steps.push(VerifyStep {
+            name: format!("{id}-restore"),
+            ok: restored.is_ok(),
+            detail: match &restored {
+                Err(error) => format!("{error:#}"),
+                Ok(()) if foreign || absent => "Nothing was released".into(),
+                Ok(()) => format!("{name} accepts requests again"),
+            },
+        });
+        paused?;
+        restored?;
+        if foreign {
+            bail!("Another controller holds {name}; release it there first");
+        }
+        Ok(())
     }
     /// Scoped live pause-and-restore test for one saved, enabled custom engine
     /// binding ID. Uses the exact same coordinator, durable journal, ownership

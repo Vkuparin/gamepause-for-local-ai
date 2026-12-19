@@ -128,54 +128,6 @@ impl CustomEngineEditor {
         dirty
     }
 
-    /// Everything an engine held through its own API needs.
-    fn api_hold_fields(
-        &mut self,
-        ui: &mut Ui,
-        p: Palette,
-        profile: &mut CustomProfile,
-        validation_error: &mut Option<String>,
-    ) -> bool {
-        let mut dirty = false;
-        ui.colored_label(
-            p.muted,
-            "GamePause asks the running server to unload and refuse new requests, and releases it \
-             afterwards. It never stops or starts the process. Basalt 0.10 or later is required.",
-        );
-        ui.add_space(4.0);
-        ui.label("Basalt address (the server itself, not a proxy)");
-        if ui
-            .add(TextEdit::singleline(&mut self.endpoint_addr).hint_text("127.0.0.1:8080"))
-            .changed()
-        {
-            let sealed_bearer = profile.endpoint.take().and_then(|e| e.sealed_bearer);
-            let address = self.endpoint_addr.trim().to_string();
-            profile.endpoint = (!address.is_empty()).then_some(Endpoint {
-                address,
-                sealed_bearer,
-            });
-            dirty = true;
-        }
-        dirty |= self.bearer_fields(ui, p, profile, "API key", validation_error);
-        ui.colored_label(
-            p.muted,
-            "A server started without an API key accepts any text here.",
-        );
-        ui.add_space(4.0);
-        ui.collapsing("Advanced options", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Reload timeout (seconds, at least 120 is always allowed)");
-                dirty |= ui
-                    .add(
-                        DragValue::new(&mut profile.startup_timeout_secs)
-                            .range(STARTUP_TIMEOUT_RANGE),
-                    )
-                    .changed();
-            });
-        });
-        dirty
-    }
-
     fn sync_from(&mut self, id: &str, profile: &CustomProfile) {
         if self.synced_id.as_deref() == Some(id) {
             return;
@@ -321,7 +273,10 @@ impl Dashboard {
             ui.heading("Custom engines");
             ui.add_space(design::GAP);
             if ui
-                .add_enabled(custom_count < 8, Button::new("Add engine..."))
+                .add_enabled(
+                    custom_count < super::basalt::MAX_ENGINES,
+                    Button::new("Add engine..."),
+                )
                 .clicked()
             {
                 self.custom_editor.adding = !self.custom_editor.adding;
@@ -329,8 +284,8 @@ impl Dashboard {
         });
         ui.colored_label(
             p.muted,
-            "Pause other local inference servers: through Basalt's own API, or by stopping a \
-             program and starting it again with your script.",
+            "Pause other local inference servers by stopping the program and starting it again \
+             with your script. Basalt 0.10 or later has its own page.",
         );
 
         if self.custom_editor.adding {
@@ -343,7 +298,7 @@ impl Dashboard {
                      adding a template.",
                 );
                 ui.horizontal_wrapped(|ui| {
-                    for template in PresetTemplate::all() {
+                    for template in PresetTemplate::all().into_iter().filter(|t| !t.api_hold) {
                         if ui.button(template.label).clicked() {
                             let id =
                                 generate_custom_id(&self.edit_config.providers, template.preset);
@@ -376,7 +331,9 @@ impl Dashboard {
                     id,
                     enabled,
                     profile,
-                } => Some((id.clone(), profile.name.clone(), profile.preset, *enabled)),
+                } if !profile.holds_through_api() => {
+                    Some((id.clone(), profile.name.clone(), profile.preset, *enabled))
+                }
                 _ => None,
             })
             .collect();
@@ -479,24 +436,11 @@ impl Dashboard {
                             ui.label("Name");
                             dirty |= ui.text_edit_singleline(&mut profile.name).changed();
 
-                            if profile.holds_through_api() {
-                                dirty |= self.custom_editor.api_hold_fields(
-                                    ui,
-                                    p,
-                                    profile,
-                                    &mut validation_error,
-                                );
-                                ui.add_space(6.0);
-                                dirty |= ui
-                                    .styled_checkbox(enabled, "Pause this engine while gaming")
-                                    .changed();
-                                return;
-                            }
                             if profile.preset == Preset::Basalt {
                                 ui.colored_label(
                                     p.muted,
                                     "This profile stops and restarts the Basalt process. For \
-                                     Basalt 0.10 or later, add the API hold template instead.",
+                                     Basalt 0.10 or later, use the Basalt page instead.",
                                 );
                             }
 
@@ -941,8 +885,15 @@ impl Dashboard {
         }
 
         self.save_bar(ui, s, p);
-
         if let Some(selected_id) = self.custom_editor.selected_id.clone() {
+            self.profile_checks(ui, s, p, &selected_id);
+        }
+    }
+
+    /// Read-only check and live test of one saved engine, with their results.
+    pub(super) fn profile_checks(&mut self, ui: &mut Ui, s: &Shared, p: Palette, id: &str) {
+        let selected_id = id.to_owned();
+        {
             let saved_profile = s.config.providers.iter().find_map(|prov| match prov {
                 Provider::Custom {
                     id,

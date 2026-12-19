@@ -6,7 +6,7 @@
 
 **Give your games the VRAM. Get your local AI back afterward.**
 
-GamePause is a small native Windows tray app. When a game starts, it saves the supported state of your local AI providers, pauses them, and restores them after you stop playing. LM Studio, Ollama and Hermes are enabled by default. Existing provider choices are preserved when upgrading. There is no model list to maintain.
+GamePause is a small native Windows tray app. When a game starts, it saves the supported state of your local AI providers, pauses them, and restores them after you stop playing. LM Studio, Ollama and Hermes are enabled by default. Basalt 0.10 or later is supported once you enter its address and API key. Existing provider choices are preserved when upgrading. There is no model list to maintain.
 
 ![A real session: AI running, paused when a game starts, restored after it closes](docs/images/pause-cycle.gif)
 
@@ -50,7 +50,7 @@ Closing the window leaves GamePause watching from the tray. Left-click the icon 
 ## Get started
 
 1. Download **Setup.exe** from [Releases](https://github.com/Vkuparin/gamepause-for-local-ai/releases) and install it. GamePause starts in the tray and, by default, at Windows sign-in.
-2. Use LM Studio, Ollama or Hermes as usual. For LM Studio, its `lms` command-line tool must be installed; GamePause finds it on its own. For Hermes, keep its Desktop/backend open; check **Advanced > Hermes** if upgrading from 2.6.0 with Hermes disabled. A Hermes-only setup needs no LM Studio installation.
+2. Use LM Studio, Ollama or Hermes as usual. For LM Studio, its `lms` command-line tool must be installed; GamePause finds it on its own. For Hermes, keep its Desktop/backend open; check **Advanced > Hermes** if upgrading from 2.6.0 with Hermes disabled. A Hermes-only setup needs no LM Studio installation. For Basalt, enter the server's address and API key under **Advanced > Basalt**.
 3. Play. Automatic pausing is on from the first launch.
 
 If a game is not recognized, open **Running apps** while it runs and choose **Add as game**. GamePause also points out fullscreen programs that look like games it does not know.
@@ -80,6 +80,7 @@ The installer and executables are unsigned, so Windows may show a publisher warn
 | LM Studio | 0.4.25 | Full restore uses LM Studio's internal protocol, so a newer version can need a GamePause update. |
 | Ollama | 0.35.1, 0.40.0, 0.40.3 | One local GGUF model per run. Desktop shutdown/restart tested with 0.40.3 only. Embedding, vision and multi-model sessions have automated coverage only. |
 | llama.cpp, KoboldCpp | none yet | Stop and restart was tested with stand-in programs. |
+| Basalt 0.10 or later | None tested live | Pause and release through Basalt's own API, tested only with a stand-in server that follows the 0.10.0 API. |
 | Hermes managed runtime | llama.cpp b11370, CUDA | Native pause/start and Qwen3.8-27B-UD-Q4_K_M replay passed; live context and saved preferences matched. No broader Hermes release range claimed. |
 
 Using another version? **Advanced > Diagnostics** shows what GamePause can see, and a [report](https://github.com/Vkuparin/gamepause-for-local-ai/issues) with that output helps extend this table.
@@ -106,4 +107,4 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo build --locked --release
 ```
 
-See [Contributing](CONTRIBUTING.md), [Security](SECURITY.md) and the [roadmap](docs/ROADMAP.md). Free under the [MIT license](LICENSE); binary distributions include dependency licenses. GamePause is an independent community project, not affiliated with LM Studio, Ollama, Hermes or any launcher vendor.
+See [Contributing](CONTRIBUTING.md), [Security](SECURITY.md) and the [roadmap](docs/ROADMAP.md). Free under the [MIT license](LICENSE); binary distributions include dependency licenses. GamePause is an independent community project, not affiliated with LM Studio, Ollama, Hermes, Basalt or any launcher vendor.

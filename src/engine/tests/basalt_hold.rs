@@ -216,6 +216,54 @@ fn the_live_test_holds_and_releases_without_touching_the_process() {
     assert_eq!(setup.server.count("POST /wake"), 1);
 }
 
+#[test]
+fn the_round_trip_test_covers_an_api_held_server() {
+    let setup = Setup::new();
+    let mut engine = setup.engine();
+    let report = engine.verify_round_trip(&mut || false);
+    assert!(report.ok, "{report:?}");
+    let names = report
+        .steps
+        .iter()
+        .map(|step| step.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["basalt-1-pause", "basalt-1-restore"]);
+    assert_eq!(setup.server.count("POST /pause"), 1);
+    assert_eq!(setup.server.count("POST /wake"), 1);
+    assert!(!engine.pending());
+
+    // A server someone else holds is reported, not released.
+    setup.server.state.lock().unwrap().paused = true;
+    setup.server.state.lock().unwrap().loaded = false;
+    let report = engine.verify_round_trip(&mut || false);
+    assert!(!report.ok);
+    assert!(report.summary.contains("Another controller"), "{report:?}");
+    assert_eq!(setup.server.count("POST /wake"), 1);
+    assert!(!engine.pending());
+}
+
+#[test]
+fn diagnostics_ask_the_server_once_and_change_nothing() {
+    let setup = Setup::new();
+    let report = crate::diagnostics::doctor(&setup.config, setup.path.parent().unwrap());
+    let server = &report["providers"][0]["server"];
+    assert_eq!(server["ok"], true, "{server}");
+    assert!(
+        server["summary"]
+            .as_str()
+            .unwrap()
+            .contains("accepted the key")
+    );
+    assert_eq!(setup.server.count("POST /pause"), 0);
+    assert_eq!(setup.server.count("POST /wake"), 0);
+    let shared = crate::app::Shared {
+        config: setup.config.clone(),
+        doctor_report: Some(report),
+        ..Default::default()
+    };
+    assert!(crate::diagnostics::render(&shared).contains("Basalt server: Basalt 0.10"));
+}
+
 /// An engine that takes part in the shared hold interface.
 fn sharing(setup: &Setup) -> (Engine<Fake>, std::sync::Arc<Registry>) {
     let holds = std::sync::Arc::new(Registry::open(setup.path.parent().unwrap()).unwrap());

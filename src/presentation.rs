@@ -273,6 +273,14 @@ fn provider_lines(shared: &Shared, fallback: &str) -> String {
                     Kind::LMStudio => format!("{}: {fallback}", provider.kind().name()),
                     Kind::Ollama => "Ollama: AI state unknown until capture.".into(),
                     Kind::Process => "Other AI apps: left running until a game starts.".into(),
+                    Kind::Custom if detected && provider.api_hold().is_some() => {
+                        let name = provider.display_name();
+                        if shared.basalt_listening.contains(provider.id()) {
+                            format!("{name}: ready to pause.")
+                        } else {
+                            format!("{name}: not running; nothing to pause.")
+                        }
+                    }
                     Kind::Custom => format!("{}: {fallback}", provider.display_name()),
                     Kind::Hermes if detected && !shared.hermes_running => {
                         "Hermes: local runtime is not running.".into()
@@ -280,8 +288,7 @@ fn provider_lines(shared: &Shared, fallback: &str) -> String {
                     Kind::Hermes => "Hermes: local runtime is ready to pause.".into(),
                 };
             };
-            let api_hold = matches!(provider, crate::config::Provider::Custom { profile, .. }
-                if profile.holds_through_api());
+            let api_hold = provider.api_hold().is_some();
             let state = match report.state {
                 // Its note and error say what the server itself reported.
                 State::Paused if api_hold => "pause in effect; recovery retained.",

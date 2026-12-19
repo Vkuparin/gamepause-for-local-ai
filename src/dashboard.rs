@@ -6,6 +6,7 @@
 //! `dialogs` and `activity` each draw one part of the window.
 
 mod activity;
+mod basalt;
 mod bridge;
 mod chrome;
 mod custom_engines;
@@ -64,6 +65,7 @@ enum Page {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum SettingsPage {
     Hermes,
+    Basalt,
     General,
     Detection,
     LMStudio,
@@ -124,6 +126,7 @@ struct Dashboard {
     worker_log: Option<String>,
     shown_lm_offer: Option<crate::lmstudio::LoadoutOffer>,
     custom_editor: custom_engines::CustomEngineEditor,
+    basalt_editor: basalt::BasaltEditor,
 }
 impl Dashboard {
     fn new(
@@ -162,6 +165,7 @@ impl Dashboard {
             worker_log: None,
             shown_lm_offer: None,
             custom_editor: Default::default(),
+            basalt_editor: Default::default(),
         }
     }
     fn action(&self, action: Action, label: &str) {
@@ -506,6 +510,7 @@ impl eframe::App for Dashboard {
         if ctx.input(|i| i.viewport().close_requested()) && !self.stopping {
             self.visible = false;
             self.custom_editor.clear_sensitive();
+            self.basalt_editor.clear_sensitive();
         }
         RUNNING_REQUESTED.store(
             self.visible && self.page == Page::Running && !s.config.advanced_settings_visible,
