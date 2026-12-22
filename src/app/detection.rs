@@ -323,3 +323,13 @@ pub(super) fn action_evidence(
         scan_evidence(fallback, config, games)
     }
 }
+/// Names of these games for other programs, each once. Never their paths.
+pub(super) fn game_names(games: &[ActiveGame]) -> Vec<String> {
+    let mut names = Vec::<String>::new();
+    for game in games {
+        if names.len() < 16 && !names.contains(&game.game) {
+            names.push(game.game.clone());
+        }
+    }
+    names
+}

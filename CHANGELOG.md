@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.9.0 - 2026-12-22
+
+The [shared hold interface](https://github.com/Vkuparin/gamepause-for-local-ai/blob/main/docs/HOLD-INTERFACE.md) can do more for programs that share the GPU with local AI. Everything is optional, the interface version is still 1, and existing programs keep working unchanged.
+
+- **One engine at a time:** each engine in `status` has `paused_verified`, so a program that needs only one engine out of the way no longer waits for an unrelated one that failed.
+- **How busy Basalt is:** `status` shows running and queued requests, idle time and a request counter for a Basalt server controlled through its API. `acquire` accepts `min_idle_seconds` and refuses while the server was used more recently. GamePause asks the server only while a program uses the interface. Requests that Basalt refuses during a pause are not counted, because Basalt does not report them.
+- **Only if free:** `acquire` accepts `if_unheld` and refuses while a game runs, or while you or another program keeps AI paused.
+- **Moving a hold:** `renew` can change the hold's process and reason, so a launcher can hand it to its worker without a second hold.
+- **Recognizing holds:** `acquire` returns a public `hold_id`, and `status` lists each hold's `id` and `pid`.
+- **Game names:** `status` lists the running games.
+- **Faster return:** `release` accepts `fast_restore`, which skips the restore delay if no game or manual pause was involved.
+- The `--hold-*` switches have matching options: `--if-unheld`, `--min-idle`, `--pid` and `--reason` on renew, and `--fast-restore`. A refused command also prints the error code.
+
+Tested with automated tests and stand-in servers, not with a real pause or a real Basalt server. Settings, recovery and saved hold formats are unchanged.
+
 ## 2.8.2 - 2026-12-22
 
 **Fixes**

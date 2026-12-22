@@ -1115,7 +1115,7 @@ dependencies = [
 
 [[package]]
 name = "gamepause"
-version = "2.8.2"
+version = "2.9.0"
 dependencies = [
  "anyhow",
  "eframe",

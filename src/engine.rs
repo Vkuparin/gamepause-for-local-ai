@@ -22,6 +22,14 @@ use anyhow::{Result, bail};
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
+type ActivityReading = (
+    std::time::Instant,
+    Option<crate::custom_engine::ServerActivity>,
+);
+/// Shortest time between two looks at one server's use.
+const ACTIVITY_INTERVAL: Duration = Duration::from_millis(1500);
+/// The same after a look that failed, which may have taken seconds.
+const ACTIVITY_RETRY: Duration = Duration::from_secs(8);
 type ProviderObserver = Box<dyn FnMut(&[crate::coordinator::Report]) + Send>;
 
 /// Durable recovery summary for one provider, published in `status.json`.
@@ -99,6 +107,11 @@ pub struct Engine<B: Backend> {
     holds: std::sync::Arc<crate::shared_hold::Registry>,
     /// The newest of those this engine has acted on.
     hold_generation: u64,
+    /// A game or the user took part in the current pause, or that is unknown
+    /// after a restart. Its end keeps the full restore delay.
+    pause_shared: bool,
+    /// The last look at how busy each API-held server is.
+    server_activity: std::collections::BTreeMap<String, ActivityReading>,
     provider_now: Duration,
     progress: Option<Box<dyn FnMut(Activity) + Send>>,
     quiet_since: Option<f64>,
@@ -131,6 +144,7 @@ impl<B: Backend> Engine<B> {
         } else {
             Activity::Unknown
         };
+        let pause_shared = recovery.is_some();
         let claims = crate::ownership::SharedClaims::default();
         let mut process_runtime = crate::provider_runtime::ProcessRuntime::default();
         process_runtime.set_claims(claims.clone());
@@ -171,6 +185,8 @@ impl<B: Backend> Engine<B> {
             claims,
             holds: Default::default(),
             hold_generation: 0,
+            pause_shared,
+            server_activity: Default::default(),
             provider_now: Duration::ZERO,
             progress: None,
             quiet_since: None,
@@ -539,8 +555,70 @@ impl<B: Backend> Engine<B> {
             }
         }
     }
-    /// Tell other programs what this tick verified.
-    pub fn publish_holds(&self, gaming: bool) {
+    /// Look at how busy the API-held servers are, while a program wants to
+    /// know. Read-only, and never evidence for control.
+    pub fn read_server_activity(&mut self) {
+        if self.config.mode != "active"
+            || self.disabled
+            || self.resume_pending
+            || !self.holds.asked()
+        {
+            self.server_activity.clear();
+            return;
+        }
+        let mut readings = std::mem::take(&mut self.server_activity);
+        for provider in &self.config.providers {
+            let Some(profile) = provider.api_hold().filter(|_| provider.enabled()) else {
+                continue;
+            };
+            let old = readings.remove(provider.id()).filter(|(taken, reading)| {
+                let wait = if reading.is_some() {
+                    ACTIVITY_INTERVAL
+                } else {
+                    ACTIVITY_RETRY
+                };
+                taken.elapsed() < wait
+            });
+            let reading = old.unwrap_or_else(|| {
+                let reading = crate::custom_engine::read_activity(profile);
+                (std::time::Instant::now(), reading)
+            });
+            self.server_activity.insert(provider.id().into(), reading);
+        }
+    }
+    /// This one engine is verified paused, whatever the others do.
+    fn engine_paused(&self, id: &str) -> bool {
+        self.activity.pausing()
+            && !self.resume_pending
+            && self
+                .coordinator_memory
+                .as_ref()
+                .is_some_and(|memory| !memory.persistence_pending())
+            && self
+                .provider_statuses
+                .iter()
+                .any(|report| report.id == id && report.state == crate::coordinator::State::Paused)
+            && self.recovery.as_ref().is_some_and(|journal| {
+                journal.session.intent == Intent::Pause
+                    && journal.providers.iter().any(|entry| {
+                        entry.binding.id == id
+                            && match &entry.payload {
+                                crate::recovery::Payload::LMStudio(s) => s.pause_complete,
+                                crate::recovery::Payload::Ollama(s) => s.pause_complete,
+                                crate::recovery::Payload::Process(s) => s.pause_complete,
+                                crate::recovery::Payload::Hermes(s) => s.pause_complete,
+                                crate::recovery::Payload::Custom(s) => s.pause_complete,
+                                crate::recovery::Payload::Basalt(s) => {
+                                    s.pause_complete
+                                        && s.stage != crate::custom_engine::HoldStage::Foreign
+                                }
+                            }
+                    })
+            })
+    }
+    /// Tell other programs what this tick verified. `games` are the names of
+    /// the running games.
+    pub fn publish_holds(&self, games: Vec<String>) {
         let control = self.control_config();
         let enabled = self.config.any_provider_enabled();
         let managing = self.config.mode == "active" && !self.disabled && enabled;
@@ -561,7 +639,7 @@ impl<B: Backend> Engine<B> {
                 managing,
                 mode: self.config.mode.clone(),
                 paused,
-                game: gaming,
+                games,
                 manual: self.manual_pause,
                 engines: self
                     .config
@@ -588,6 +666,9 @@ impl<B: Backend> Engine<B> {
                             .iter()
                             .find(|report| report.id == provider.id())
                             .map_or(crate::coordinator::State::Uncaptured, |report| report.state),
+                        paused_verified: paused || self.engine_paused(provider.id()),
+                        reports_activity: provider.api_hold().is_some(),
+                        activity: self.server_activity.get(provider.id()).copied(),
                     })
                     .collect(),
                 generation: self.hold_generation,
@@ -831,6 +912,11 @@ impl<B: Backend> Engine<B> {
         if gaming || held {
             self.resume_grace = false;
             self.quiet_since = None;
+            if gaming || self.manual_pause {
+                self.pause_shared = true;
+            } else if !self.pending() {
+                self.pause_shared = false;
+            }
             let watched = self.watch_holds();
             if watched.is_err()
                 || self.provider_work_ready(Intent::Pause, now)
@@ -841,7 +927,14 @@ impl<B: Backend> Engine<B> {
             }
         } else if self.pending() {
             let since = *self.quiet_since.get_or_insert(now);
-            let remaining = self.config.restore_delay_seconds - (now - since);
+            // The delay absorbs game relaunches. A program that only borrowed
+            // the GPU and says it is done needs none.
+            let borrowed = !self.pause_shared && !self.resume_grace;
+            let remaining = if borrowed && self.holds.fast_restore() {
+                0.
+            } else {
+                self.config.restore_delay_seconds - (now - since)
+            };
             if remaining > 0. {
                 if self.resume_grace {
                     self.set_activity(Activity::Recovery);

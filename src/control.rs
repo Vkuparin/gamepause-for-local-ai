@@ -30,6 +30,20 @@ impl Activity {
         )
     }
 
+    /// A pause is being made, stands, or is about to be tried again.
+    pub fn pausing(self) -> bool {
+        matches!(
+            self,
+            Self::Capturing
+                | Self::WaitingForInference
+                | Self::Unloading
+                | Self::Paused
+                | Self::ManualHold
+                | Self::Countdown
+                | Self::PartialFailure
+        )
+    }
+
     pub fn progress_message(self) -> &'static str {
         match self {
             Self::Capturing => "AI: capturing provider settings before pausing",

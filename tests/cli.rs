@@ -332,6 +332,9 @@ fn hold_commands_answer_scripts_without_a_message_box() {
             &["--hold-release"][..],
             &["--hold-status", "--ttl", "60"],
             &["--hold-acquire", "Test", "--wait", "soon"],
+            &["--hold-acquire", "Test", "--min-idle", "soon"],
+            &["--hold-renew", "0", "--if-unheld"],
+            &["--hold-status", "--fast-restore"],
             &["--hold-everything"],
         ] {
             let output = Command::new(program)

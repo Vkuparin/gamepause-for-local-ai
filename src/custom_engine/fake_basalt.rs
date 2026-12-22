@@ -35,6 +35,8 @@ pub(crate) struct State {
     pub loading: bool,
     pub running: u64,
     pub queued: u64,
+    /// The `activity` object, left out while null.
+    pub activity: Value,
     /// `models[]` rows of a server with several models.
     pub models: Vec<Value>,
     pub pause: VecDeque<Scripted>,
@@ -56,6 +58,9 @@ impl State {
         // The field is absent, not false, while nothing holds the server.
         if self.paused {
             body["paused"] = json!(true);
+        }
+        if !self.activity.is_null() {
+            body["activity"] = self.activity.clone();
         }
         if !self.models.is_empty() {
             body["models"] = json!(self.models);
@@ -89,6 +94,7 @@ impl FakeBasalt {
             loading: false,
             running: 0,
             queued: 0,
+            activity: Value::Null,
             models: vec![],
             pause: VecDeque::new(),
             wake: VecDeque::new(),

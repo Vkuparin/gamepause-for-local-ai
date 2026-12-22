@@ -7,6 +7,7 @@
 //! with later tickets; the bounded read-only HTTP observation helper is
 //! here. The boundary itself is injectable and fully exercised against
 //! stand-ins in tests.
+mod activity;
 mod basalt_api;
 mod check;
 mod config;
@@ -25,6 +26,7 @@ mod target;
 /// addresses live in the profile, not in a single shared route.
 pub const ROUTE: &str = "local-custom";
 
+pub use activity::{ServerActivity, read_activity};
 pub use check::{CheckReport, DiagnosticSummaryDto, check_profile};
 pub use config::{
     BusyProbe, CustomProfile, DEFAULT_STARTUP_TIMEOUT_SECS, DEFAULT_STOP_TIMEOUT_SECS, Endpoint,

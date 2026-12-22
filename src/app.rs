@@ -75,17 +75,33 @@ fn hold_command(
             ttl: None,
             pid: None,
             wait: None,
+            if_unheld: false,
+            min_idle: None,
         },
         "--hold-renew" => Command::Renew {
             token: value("a token")?,
             ttl: None,
+            pid: None,
+            reason: None,
         },
         "--hold-release" => Command::Release {
             token: value("a token")?,
+            fast_restore: false,
         },
         _ => bail!("Unknown argument {name}"),
     };
     while let Some(option) = args.next() {
+        match (option.as_str(), &mut command) {
+            ("--if-unheld", Command::Acquire { if_unheld, .. }) => {
+                *if_unheld = true;
+                continue;
+            }
+            ("--fast-restore", Command::Release { fast_restore, .. }) => {
+                *fast_restore = true;
+                continue;
+            }
+            _ => (),
+        }
         let value = args
             .next()
             .with_context(|| format!("{option} needs a value"))?;
@@ -93,8 +109,13 @@ fn hold_command(
             ("--ttl", Command::Acquire { ttl, .. } | Command::Renew { ttl, .. }) => {
                 *ttl = Some(value.parse().context("--ttl needs whole seconds")?);
             }
-            ("--reason", Command::Acquire { reason, .. }) => *reason = Some(value),
-            ("--pid", Command::Acquire { pid, .. }) => {
+            ("--reason", Command::Acquire { reason, .. } | Command::Renew { reason, .. }) => {
+                *reason = Some(value);
+            }
+            ("--min-idle", Command::Acquire { min_idle, .. }) => {
+                *min_idle = Some(value.parse().context("--min-idle needs whole seconds")?);
+            }
+            ("--pid", Command::Acquire { pid, .. } | Command::Renew { pid, .. }) => {
                 *pid = Some(value.parse().context("--pid needs a process id")?);
             }
             ("--wait", Command::Acquire { wait, .. }) => {
@@ -159,7 +180,13 @@ fn options() -> Result<Options> {
 fn answer_hold(result: Result<Value>) -> Result<()> {
     let (reply, code) = match result {
         Ok(reply) => (reply, 0),
-        Err(error) => (json!({"ok": false, "message": format!("{error:#}")}), 1),
+        Err(error) => {
+            let mut reply = json!({"ok": false, "message": format!("{error:#}")});
+            if let Some(code) = crate::shared_hold::code(&error) {
+                reply["error"] = json!(code);
+            }
+            (reply, 1)
+        }
     };
     println!("{}", serde_json::to_string_pretty(&reply)?);
     std::process::exit(code)
@@ -177,7 +204,7 @@ pub fn main(console: bool) -> Result<()> {
     }
     if args.help {
         println!(
-            "GamePause for Local AI: pauses local AI for games\n--background --data-dir PATH --restore\nDevelopment and diagnostics: --headless --active --observe --duration SECONDS --doctor --discover --verify\nFor other programs that need the GPU, while GamePause runs: --hold-status, --hold-acquire NAME [--ttl SECONDS] [--reason TEXT] [--pid PID] [--wait SECONDS], --hold-renew TOKEN [--ttl SECONDS], --hold-release TOKEN\nDefault: automatic pausing with a native dashboard. --background starts in the tray. --observe is a diagnostic override. --verify pauses/restores enabled LM Studio, Ollama, Hermes and Basalt providers, using durable recovery; close games and the GUI first. --doctor never starts/stops the server or unloads models. --restore retries a pending restore when GamePause is not running and reports the result. Ollama is used when it is running and ignored when it is not; turn it off in Advanced settings or its enabled config field. Tested with Ollama 0.35.1 and 0.40.0. Local GGUF completion models are restored with their identity, context and the keep-alive time left at pause; other local models are unloaded without reload; full load options and conversations are not preserved."
+            "GamePause for Local AI: pauses local AI for games\n--background --data-dir PATH --restore\nDevelopment and diagnostics: --headless --active --observe --duration SECONDS --doctor --discover --verify\nFor other programs that need the GPU, while GamePause runs: --hold-status, --hold-acquire NAME [--ttl SECONDS] [--reason TEXT] [--pid PID] [--wait SECONDS] [--if-unheld] [--min-idle SECONDS], --hold-renew TOKEN [--ttl SECONDS] [--reason TEXT] [--pid PID], --hold-release TOKEN [--fast-restore]\nDefault: automatic pausing with a native dashboard. --background starts in the tray. --observe is a diagnostic override. --verify pauses/restores enabled LM Studio, Ollama, Hermes and Basalt providers, using durable recovery; close games and the GUI first. --doctor never starts/stops the server or unloads models. --restore retries a pending restore when GamePause is not running and reports the result. Ollama is used when it is running and ignored when it is not; turn it off in Advanced settings or its enabled config field. Tested with Ollama 0.35.1 and 0.40.0. Local GGUF completion models are restored with their identity, context and the keep-alive time left at pause; other local models are unloaded without reload; full load options and conversations are not preserved."
         );
         return Ok(());
     }
@@ -717,7 +744,7 @@ fn run(
         }
     });
     // Lets programs ask for a pause from the start; discovery may take a while.
-    engine.publish_holds(false);
+    engine.publish_holds(vec![]);
     let mut scanner = Scanner::new(engine.config.clone())?;
     let mut power_generation = 0;
     let guard_power = power.clone();
@@ -1052,7 +1079,16 @@ fn run(
                     ask_prompt.join(", ")
                 );
             }
-            engine.publish_holds(gaming);
+            engine.read_server_activity();
+            engine.publish_holds(if gaming {
+                detection::game_names(if active.is_empty() {
+                    &all_active
+                } else {
+                    &active
+                })
+            } else {
+                vec![]
+            });
             for event in engine.take_events() {
                 log(&folder, &event);
             }
@@ -1145,7 +1181,7 @@ fn run(
                 ask_approved.clear();
                 engine.gameplay.revoke();
                 engine.activity = Activity::DetectionUnavailable;
-                engine.publish_holds(false);
+                engine.publish_holds(vec![]);
                 if let Ok(mut shared) = state.lock() {
                     shared.activity = Activity::DetectionUnavailable;
                     shared.detection_ok = false;

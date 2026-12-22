@@ -12,6 +12,16 @@
 
 Using another version? **Advanced > Diagnostics** shows what GamePause can see, and a [report](https://github.com/Vkuparin/gamepause-for-local-ai/issues) with that output helps extend this table.
 
+## 2.9.0 shared hold interface additions - 2026-12-22
+
+**Not exercised live.** No real pause, Basalt server, GPU or game was used. Automated tests use the in-process stand-in server and private named pipes:
+
+- **Interface**: moving a hold between two real child processes, public ids, `if_unheld` with eight parallel programs, `min_idle_seconds` with missing, failed, old, short and sufficient readings, and the command-line options over a real pipe.
+- **Engine**: two servers of which one refuses to pause, a server held by another controller, `fast_restore` alone and after a game or a restart, and no contact with a server that no program asked about.
+- **Idle time**: running, queued and loading servers, missing or malformed fields, no request yet, and servers with several models.
+
+The `activity` fields were read from the source of an installed Basalt build, not from a running server. **Still to verify live**: those fields and the time from `fast_restore` until a real server answers again.
+
 ## 2.8.2 dashboard and hold fixes - 2026-12-22
 
 **Not exercised live.** No real pause, AI server, GPU or game was used. New automated tests cover the waiting hold client over a real named pipe, tracked round-trip results, kept drafts and API keys, refused saves, leaving Advanced with edits, keyboard movement through a long table, and dismissed messages. The dashboard pages were rendered in an isolated window with fictional state at 1114 and 620 pixels wide. The still-to-verify list below is unchanged.

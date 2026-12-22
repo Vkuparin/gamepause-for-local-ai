@@ -151,8 +151,26 @@ pub struct Status {
     pub residency: Residency,
     pub running: Option<u64>,
     pub queued: Option<u64>,
+    /// Requests of the shown model so far, including any in progress.
+    pub requests: Option<u64>,
+    in_flight: Option<u64>,
+    /// Epoch seconds when a request last started or finished.
+    last_request_at: Option<u64>,
+    /// The activity above covers everything this server did lately. With
+    /// several models it describes only the one that is shown.
+    covers_server: bool,
 }
 impl Status {
+    /// How long the server has done nothing, or `None` when its answer does
+    /// not prove it.
+    pub fn idle_seconds(&self, now: u64) -> Option<u64> {
+        let (running, queued, in_flight) = (self.running?, self.queued?, self.in_flight?);
+        if running > 0 || queued > 0 || in_flight > 0 || self.residency.loading {
+            return Some(0);
+        }
+        self.covers_server
+            .then(|| now.saturating_sub(self.last_request_at.unwrap_or(self.started)))
+    }
     /// Whether this is still the server that reported `started` earlier.
     pub fn same_server(&self, started: u64) -> bool {
         self.started == started || self.model_starts.contains(&started)
@@ -180,6 +198,20 @@ impl Status {
                 .and_then(|concurrency| concurrency.get(key))
                 .and_then(Value::as_u64)
         };
+        let activity = |key| {
+            body.get("activity")
+                .and_then(|activity| activity.get(key))
+                .and_then(Value::as_u64)
+        };
+        // A present but unreadable time must not pass for "no request yet".
+        let last_known = body
+            .pointer("/activity/last_request_at")
+            .is_some_and(|value| value.is_null() || value.is_u64());
+        let models = body.get("models").and_then(Value::as_array);
+        // A server that keeps one model loaded shows the one it used last.
+        let one_model = models.is_none_or(|models| models.len() <= 1)
+            || (body.get("loaded_models").is_none()
+                && body.get("loaded").and_then(Value::as_bool) == Some(true));
         Ok(Self {
             engine: body
                 .get("engine")
@@ -196,6 +228,10 @@ impl Status {
             residency: Residency::parse(body)?,
             running: count("running"),
             queued: count("queued"),
+            requests: activity("requests"),
+            in_flight: activity("in_flight"),
+            last_request_at: activity("last_request_at"),
+            covers_server: last_known && one_model,
         })
     }
 }
@@ -379,4 +415,63 @@ fn exchange(
         }
     }
     Ok((status, bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn idle(change: impl FnOnce(&mut Value)) -> Option<u64> {
+        let mut body = json!({
+            "engine": "0.10.0", "started": 1_000, "loaded": true, "loading": false,
+            "concurrency": {"running": 0, "queued": 0},
+            "activity": {"requests": 3, "in_flight": 0, "last_request_at": 1_500},
+            "models": [{"id": "one"}],
+        });
+        change(&mut body);
+        Status::parse(&body).unwrap().idle_seconds(2_000)
+    }
+
+    #[test]
+    fn idle_time_is_reported_only_when_the_answer_proves_it() {
+        assert_eq!(idle(|_| ()), Some(500));
+        // No request since the server started.
+        assert_eq!(
+            idle(|body| body["activity"]["last_request_at"] = Value::Null),
+            Some(1_000)
+        );
+        for (part, key) in [
+            ("concurrency", "running"),
+            ("concurrency", "queued"),
+            ("activity", "in_flight"),
+        ] {
+            assert_eq!(idle(|body| body[part][key] = json!(1)), Some(0), "{key}");
+            assert_eq!(idle(|body| body[part][key] = Value::Null), None, "{key}");
+        }
+        assert_eq!(idle(|body| body["loading"] = json!(true)), Some(0));
+        assert_eq!(idle(|body| body["activity"] = json!({})), None);
+        assert_eq!(
+            idle(|body| body["activity"]["last_request_at"] = json!("soon")),
+            None
+        );
+        // One of several models is shown; it stands for the server only while
+        // it is the one that is loaded.
+        let two = json!([{"id": "one"}, {"id": "two"}]);
+        assert_eq!(idle(|body| body["models"] = two.clone()), Some(500));
+        assert_eq!(
+            idle(|body| {
+                body["models"] = two.clone();
+                body["loaded"] = json!(false);
+            }),
+            None
+        );
+        assert_eq!(
+            idle(|body| {
+                body["models"] = two.clone();
+                body["loaded_models"] = json!(["one", "two"]);
+            }),
+            None
+        );
+    }
 }

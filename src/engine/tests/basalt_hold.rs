@@ -179,7 +179,7 @@ fn a_foreign_hold_is_reported_and_left_alone() {
         "{}",
         engine.message
     );
-    engine.publish_holds(true);
+    engine.publish_holds(vec!["Game".into()]);
     step(&mut engine, false, 2.);
     step(&mut engine, false, 3.);
     assert!(!engine.pending());
@@ -270,12 +270,13 @@ fn sharing(setup: &Setup) -> (Engine<Fake>, std::sync::Arc<Registry>) {
     let holds = std::sync::Arc::new(Registry::open(setup.path.parent().unwrap()).unwrap());
     let mut engine = setup.engine();
     engine.use_holds(holds.clone());
-    engine.publish_holds(false);
+    engine.publish_holds(vec![]);
     (engine, holds)
 }
 fn tick(engine: &mut Engine<Fake>, gaming: bool, now: f64) {
     step(engine, gaming, now);
-    engine.publish_holds(gaming);
+    engine.read_server_activity();
+    engine.publish_holds(if gaming { vec!["Game".into()] } else { vec![] });
 }
 
 #[test]
@@ -398,4 +399,145 @@ fn a_pause_that_is_not_verified_is_never_published_as_paused() {
     let reply = holds.ask(json!({"op":"acquire","name":"Other"}));
     assert_eq!(reply["error"], "not_managing");
     holds.publish(Activity::Watching, View::default());
+}
+
+#[test]
+fn one_engine_is_verified_paused_although_another_failed() {
+    let mut setup = Setup::new();
+    let broken = FakeBasalt::start();
+    broken.edit(|state| state.pause = vec![Scripted::Reply(500, "{}"); 8].into());
+    setup.config.providers.push(Provider::Custom {
+        id: "basalt-2".into(),
+        enabled: true,
+        profile: Box::new(broken.profile()),
+    });
+    let (mut engine, holds) = sharing(&setup);
+    let status = || holds.ask(json!({"op":"status"}))["status"].clone();
+    let verified = |status: &serde_json::Value| {
+        let engines = status["engines"].as_array().unwrap().clone();
+        engines
+            .iter()
+            .map(|engine| engine["paused_verified"] == true)
+            .collect::<Vec<_>>()
+    };
+    let token = holds.ask(json!({"op":"acquire","name":"Renderer"}))["token"].clone();
+    assert_eq!(verified(&status()), [false, false]);
+    tick(&mut engine, false, 1.);
+    let seen = status();
+    assert_eq!(seen["state"], "attention", "{}", engine.message);
+    assert_eq!(seen["paused"], false);
+    assert_eq!(verified(&seen), [true, false]);
+    // A newer hold needs a newer check.
+    holds.ask(json!({"op":"acquire","name":"Other"}));
+    assert_eq!(verified(&status()), [false, false]);
+    tick(&mut engine, false, 2.);
+    assert_eq!(verified(&status()), [true, false]);
+    // The user takes AI back: nothing is promised any more.
+    engine.release_holds();
+    assert_eq!(verified(&status()), [false, false]);
+    drop(token);
+}
+
+#[test]
+fn a_foreign_hold_is_never_verified_for_another_program() {
+    let setup = Setup::new();
+    setup.server.edit(|state| {
+        state.paused = true;
+        state.loaded = false;
+    });
+    let (mut engine, holds) = sharing(&setup);
+    holds.ask(json!({"op":"acquire","name":"Renderer"}));
+    tick(&mut engine, false, 1.);
+    let status = holds.ask(json!({"op":"status"}))["status"].clone();
+    assert_eq!(status["engines"][0]["state"], "paused");
+    assert_eq!(status["engines"][0]["paused_verified"], false);
+}
+
+#[test]
+fn a_fast_release_skips_the_delay_unless_a_game_or_the_user_took_part() {
+    let mut setup = Setup::new();
+    setup.config.restore_delay_seconds = 30.;
+    let (mut engine, holds) = sharing(&setup);
+    let acquire = || holds.ask(json!({"op":"acquire","name":"Renderer"}))["token"].clone();
+    let release = |token, fast: bool| {
+        let reply = holds.ask(json!({"op":"release","token":token,"fast_restore":fast}));
+        assert_eq!(reply["ok"], true);
+    };
+    let token = acquire();
+    tick(&mut engine, false, 1.);
+    release(token, true);
+    tick(&mut engine, false, 2.);
+    assert!(!engine.pending(), "{}", engine.message);
+    assert_eq!(setup.server.count("POST /wake"), 1);
+
+    // The usual release waits.
+    let token = acquire();
+    tick(&mut engine, false, 100.);
+    release(token, false);
+    tick(&mut engine, false, 101.);
+    assert_eq!(engine.activity, Activity::Countdown);
+    tick(&mut engine, false, 132.);
+    assert!(!engine.pending());
+
+    // A game that ran meanwhile may be about to start again.
+    let token = acquire();
+    tick(&mut engine, false, 200.);
+    tick(&mut engine, true, 201.);
+    tick(&mut engine, false, 202.);
+    release(token, true);
+    tick(&mut engine, false, 203.);
+    assert_eq!(engine.activity, Activity::Countdown);
+    tick(&mut engine, false, 234.);
+    assert!(!engine.pending());
+
+    // After a restart nobody knows what else took part.
+    let token = acquire();
+    tick(&mut engine, false, 300.);
+    drop(engine);
+    let (mut engine, restarted) = sharing(&setup);
+    tick(&mut engine, false, 1.);
+    restarted.ask(json!({"op":"release","token":token,"fast_restore":true}));
+    tick(&mut engine, false, 2.);
+    assert!(engine.pending());
+}
+
+#[test]
+fn a_server_is_asked_about_its_use_only_while_a_program_wants_to_know() {
+    let setup = Setup::new();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    setup.server.edit(|state| {
+        state.activity = json!({"requests": 7, "in_flight": 0, "last_request_at": now - 400});
+    });
+    let (mut engine, holds) = sharing(&setup);
+    tick(&mut engine, false, 1.);
+    tick(&mut engine, false, 2.);
+    assert_eq!(setup.server.count("GET /v1/status"), 0);
+    let status = || holds.ask(json!({"op":"status"}))["status"]["engines"][0]["activity"].clone();
+    assert!(status().is_null());
+    tick(&mut engine, false, 3.);
+    let seen = status();
+    assert_eq!(seen["requests"], 7);
+    assert_eq!(seen["running"], 0);
+    assert!(seen["idle_seconds"].as_u64().unwrap() >= 400, "{seen}");
+    assert_eq!(setup.server.count("GET /v1/status"), 1);
+    // Ticks in quick succession share one look.
+    let looked = std::time::Instant::now();
+    tick(&mut engine, false, 4.);
+    if looked.elapsed() < std::time::Duration::from_millis(500) {
+        assert!(setup.server.count("GET /v1/status") <= 2);
+    }
+    let asked = setup.server.count("GET /v1/status");
+    tick(&mut engine, false, 4.5);
+    assert!(setup.server.count("GET /v1/status") <= asked + 1);
+    let reply = holds.ask(json!({"op":"acquire","name":"Batch","min_idle_seconds":300}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(setup.server.count("POST /pause"), 0);
+
+    // Observation mode contacts nothing.
+    engine.config.mode = "observe".into();
+    tick(&mut engine, false, 5.);
+    assert!(status().is_null());
 }
