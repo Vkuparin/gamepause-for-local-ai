@@ -943,8 +943,9 @@ pub(crate) fn http_server(
     listener.set_nonblocking(true).unwrap();
     let endpoint = listener.local_addr().unwrap().to_string();
     let thread = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
         for _ in 0..count {
+            // For each request, and generous: hosted runners stall for seconds.
+            let deadline = Instant::now() + Duration::from_secs(20);
             let mut stream = loop {
                 match listener.accept() {
                     Ok((stream, _)) => break stream,
