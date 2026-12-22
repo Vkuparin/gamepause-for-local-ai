@@ -2,7 +2,7 @@ use super::{
     activity::read_worker_log,
     bridge::dispatch,
     dialogs::confirmed_resume,
-    game_rules::set_ignored,
+    game_rules::{program_name, set_ignored},
     native::native_options,
     view_data::{Tone, provider_status, rows, sort_rows},
     *,
@@ -244,6 +244,198 @@ fn success_toasts_expire_unchanged_results_and_errors_persist() {
             .message(&s, start + Duration::from_secs(120))
             .is_some()
     );
+}
+#[test]
+fn a_dismissed_failure_returns_only_after_a_new_command() {
+    let now = Instant::now();
+    let mut toast = Toast::new();
+    let mut s = Shared::default();
+    s.commands.local(Outcome::Failed, "Save refused");
+    assert!(toast.message(&s, now).is_some());
+    toast.dismiss(&s);
+    assert!(toast.message(&s, now).is_none());
+    s.commands.local(Outcome::Failed, "Save refused");
+    assert!(toast.message(&s, now).is_some());
+}
+/// One frame of the whole dashboard with these keys pressed.
+fn draw_keys(d: &mut Dashboard, ctx: &Context, s: &Shared, keys: &[Key]) {
+    let _ = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1114.0, 848.0))),
+            events: keys
+                .iter()
+                .map(|key| Event::Key {
+                    key: *key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                })
+                .collect(),
+            ..Default::default()
+        },
+        |ctx| d.draw(ctx, s),
+    );
+}
+fn context() -> Context {
+    let ctx = Context::default();
+    design::fonts(&ctx);
+    ctx
+}
+#[test]
+fn help_and_messages_leave_an_open_dialog_alone() {
+    let mut s = fixture();
+    s.config.advanced_settings_visible = true;
+    let mut d = dashboard(s.clone());
+    let ctx = context();
+    d.validation = "Check these settings: fixture".into();
+    d.modal = Some(Modal::Add {
+        name: "Typed name".into(),
+        path: String::new(),
+        auto: true,
+    });
+    draw_keys(&mut d, &ctx, &s, &[Key::F1]);
+    assert!(matches!(&d.modal, Some(Modal::Add { name, .. }) if name == "Typed name"));
+    assert!(d.validation.is_empty(), "a page's message is not repeated");
+    // The dialog's own message stays while it is open.
+    d.validation = "Enter a game name.".into();
+    draw_keys(&mut d, &ctx, &s, &[]);
+    assert_eq!(d.validation, "Enter a game name.");
+    d.modal = None;
+    draw_keys(&mut d, &ctx, &s, &[Key::F1]);
+    assert!(matches!(d.modal, Some(Modal::Help)));
+}
+#[test]
+fn leaving_advanced_asks_about_unsaved_edits_and_an_open_list_keeps_escape() {
+    let mut s = fixture();
+    s.config.advanced_settings_visible = true;
+    let (tx, rx) = mpsc::channel();
+    let mut d = dashboard(s.clone());
+    d.tx = tx;
+    let ctx = context();
+    draw_keys(&mut d, &ctx, &s, &[]);
+    Popup::open_id(&ctx, Id::new("fixture list"));
+    draw_keys(&mut d, &ctx, &s, &[Key::Escape]);
+    assert!(d.modal.is_none() && rx.try_recv().is_err());
+    Popup::close_all(&ctx);
+    d.edit_config.pause_hotkey = "Ctrl+Alt+P".into();
+    d.dirty = true;
+    d.leave_advanced(&s);
+    assert!(matches!(d.modal, Some(Modal::Discard)) && rx.try_recv().is_err());
+    d.modal = None;
+    d.discard_draft(&s);
+    d.leave_advanced(&s);
+    assert!(rx.try_recv().is_ok());
+}
+#[test]
+fn a_refresh_keeps_an_unfinished_draft_and_a_typed_key() {
+    let mut s = fixture();
+    s.config.advanced_settings_visible = true;
+    let mut d = dashboard(s.clone());
+    let ctx = context();
+    // Half-typed: not a valid shortcut yet.
+    d.edit_config.pause_hotkey = "Ctrl+".into();
+    d.dirty = true;
+    assert!(d.edit_config.validate().is_err());
+    s.revision += 1;
+    draw_keys(&mut d, &ctx, &s, &[]);
+    assert_eq!(d.edit_config.pause_hotkey, "Ctrl+");
+    assert!(d.dirty && d.validation.is_empty());
+
+    // Only a new key was typed for a saved server.
+    d.discard_draft(&s);
+    s.config.providers.push(sample_api_hold("basalt-1"));
+    s.revision += 1;
+    d.settings_page = SettingsPage::Basalt;
+    draw_keys(&mut d, &ctx, &s, &[]);
+    d.basalt_editor.type_key("new key");
+    d.dirty = true;
+    s.revision += 1;
+    draw_keys(&mut d, &ctx, &s, &[]);
+    assert!(d.dirty && d.basalt_editor.has_typed_key());
+    // Changing the page keeps it as an encrypted, unsaved edit.
+    d.keep_basalt_key();
+    assert!(!d.basalt_editor.has_typed_key() && d.dirty);
+    assert_ne!(d.edit_config, s.config);
+    assert!(!format!("{:?}", d.edit_config).contains("new key"));
+}
+#[test]
+fn a_refused_save_keeps_the_edits_and_a_finished_one_clears_them() {
+    let mut s = fixture();
+    s.config.advanced_settings_visible = true;
+    let mut d = dashboard(s.clone());
+    let ctx = context();
+    d.edit_config.restore_delay_seconds = 45.;
+    d.dirty = true;
+    d.save(d.edit_config.clone(), true);
+    s.commands.settings_pending = true;
+    draw_keys(&mut d, &ctx, &s, &[]);
+    assert!(d.dirty);
+    // Refused: the saved settings did not change.
+    s.commands.settings_pending = false;
+    s.revision += 1;
+    draw_keys(&mut d, &ctx, &s, &[]);
+    assert!(d.dirty);
+    assert_eq!(d.edit_config.restore_delay_seconds, 45.);
+    // Saved.
+    s.config = d.edit_config.clone();
+    s.revision += 1;
+    draw_keys(&mut d, &ctx, &s, &[]);
+    assert!(!d.dirty);
+    assert_eq!(d.edit_config, s.config);
+}
+#[test]
+fn arrow_keys_walk_a_long_table_and_keep_the_row_in_view() {
+    let mut s = fixture();
+    for index in 0..60 {
+        s.games.push(Game {
+            identity: format!("game-{index}"),
+            name: format!("Zeta {index:02}"),
+            launcher: "Steam".into(),
+            path: format!(r"D:\Fixture Games\Zeta {index:02}"),
+        });
+    }
+    let mut d = dashboard(s.clone());
+    let ctx = context();
+    let all = rows(&s, Page::Games, "");
+    d.selected = Some(all[0].path.clone());
+    d.reveal = d.selected.clone().map(|path| (path, 2));
+    for _ in 0..3 {
+        draw_keys(&mut d, &ctx, &s, &[]);
+    }
+    for expected in all.iter().take(40).skip(1) {
+        draw_keys(&mut d, &ctx, &s, &[Key::ArrowDown]);
+        assert_eq!(d.selected.as_ref(), Some(&expected.path));
+        draw_keys(&mut d, &ctx, &s, &[]);
+        draw_keys(&mut d, &ctx, &s, &[]);
+    }
+}
+#[test]
+fn a_program_that_holds_the_gpu_is_named() {
+    let mut s = Shared {
+        activity: Activity::ManualHold,
+        external_holds: Some("My renderer".into()),
+        ..Default::default()
+    };
+    let status = crate::presentation::status(&s);
+    assert_eq!(status.game.as_deref(), Some("Paused for My renderer"));
+    assert_eq!(status.tray_lines()[1], "Paused for My renderer");
+    s.external_holds = Some("x".repeat(300));
+    assert!(crate::presentation::status(&s).game.unwrap().len() < 70);
+    s.activity = Activity::Restoring;
+    assert_eq!(crate::presentation::status(&s).game, None);
+}
+#[test]
+fn program_names_drop_only_the_exe_ending() {
+    for (path, name) in [
+        (r"C:\Games\Play.EXE", "Play"),
+        ("play.exe", "play"),
+        (r"C:\Games\notes.txt", "notes.txt"),
+        (".exe", ".exe"),
+        ("ääé", "ääé"),
+    ] {
+        assert_eq!(program_name(path), name);
+    }
 }
 #[test]
 fn gameplay_resume_opens_unchecked_modal_and_does_not_send_restore() {
@@ -555,7 +747,7 @@ fn compact_provider_settings_fit_the_reported_window_without_expanding_details()
 #[test]
 #[ignore = "opens an isolated renderer window for visual review"]
 fn ui_design_review_snapshots() {
-    const STAGES: usize = 20;
+    const STAGES: usize = 24;
     struct Review {
         d: Dashboard,
         stage: usize,
@@ -668,6 +860,61 @@ fn ui_design_review_snapshots() {
                     s.pending = false;
                     self.d.settings_page = SettingsPage::Basalt;
                 }
+                // Three servers paused at once.
+                20 => {
+                    self.d.selected = None;
+                    s.ollama_installed = true;
+                    s.freed_bytes = 18_700_000_000;
+                    s.config.providers.push(sample_api_hold("basalt-1"));
+                    let report = |id: &str, kind, note: &str| Report {
+                        id: id.into(),
+                        kind,
+                        guarantee: Guarantee::SupportedFields,
+                        state: State::Paused,
+                        pending: true,
+                        error: String::new(),
+                        retry_seconds: None,
+                        note: note.into(),
+                    };
+                    for provider in &mut s.config.providers {
+                        if let crate::config::Provider::Ollama { enabled, .. } = provider {
+                            *enabled = true;
+                        }
+                    }
+                    let ollama = s.config.providers[1].id().to_owned();
+                    s.provider_statuses.push(report(&ollama, Kind::Ollama, ""));
+                    s.provider_statuses.push(report(
+                        "basalt-1",
+                        Kind::Custom,
+                        "Held through its API;",
+                    ));
+                }
+                21 => {
+                    s.config.advanced_settings_visible = true;
+                    self.d.settings_page = SettingsPage::General;
+                    self.d.dirty = true;
+                    s.commands
+                        .local(Outcome::Failed, "Could not save settings: fixture failure");
+                }
+                22 => {
+                    s.active_games.clear();
+                    s.restore_offer = None;
+                    s.activity = Activity::ManualHold;
+                    s.external_holds = Some("My renderer".into());
+                }
+                23 => {
+                    s.config.advanced_settings_visible = true;
+                    s.config.appearance = crate::config::Appearance::Light;
+                    self.d.settings_page = SettingsPage::CustomEngines;
+                    s.config.providers.push(sample_custom_provider(
+                        "custom-1",
+                        "Engine",
+                        r"C:\AI\engine.exe",
+                        false,
+                    ));
+                    self.d.custom_editor.selected_id = Some("custom-1".into());
+                    self.d.edit_config = s.config.clone();
+                }
                 17 => {
                     s.activity = Activity::Capturing;
                     s.pending = false;
@@ -723,7 +970,7 @@ fn ui_design_review_snapshots() {
         }),
     )
     .unwrap();
-    assert!(std::path::Path::new("scratch/ui-review/18.png").exists());
+    assert!(std::path::Path::new("scratch/ui-review/23.png").exists());
 }
 
 #[test]
@@ -964,6 +1211,12 @@ fn api_holds_have_their_own_status_words_and_editor() {
             "Basalt was not running; nothing to hold.",
             "Not running",
         ),
+        (
+            State::Paused,
+            "The other controller released its hold; GamePause is not holding this server.",
+            "Not paused",
+        ),
+        (State::Failed, "", "Something went wrong"),
         (State::Deferred, "", "Draining"),
         (State::Restored, "", "Accepting requests"),
     ] {

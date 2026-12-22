@@ -586,6 +586,7 @@ fn run_named(pipe: &str, command: &Command, poll: Duration) -> Result<Value> {
     let mut reply = send(pipe, &request)?;
     let Command::Acquire {
         wait: Some(seconds),
+        ttl,
         ..
     } = command
     else {
@@ -593,14 +594,39 @@ fn run_named(pipe: &str, command: &Command, poll: Duration) -> Result<Value> {
     };
     let release = json!({"op": "release", "token": reply["token"]});
     let deadline = Instant::now() + Duration::from_secs(*seconds);
-    while reply["status"]["paused"] != true {
+    loop {
+        if reply["status"]["paused"] == true {
+            // AI can be paused for another reason after this hold expired or
+            // the user ended it. Renewing proves that the caller still holds
+            // the GPU, and gives it the full time from here on.
+            let renewed = send(
+                pipe,
+                &json!({"op": "renew", "token": reply["token"], "ttl_seconds": ttl}),
+            )
+            .map_err(|error| {
+                if ended(&error) {
+                    return error.context("The hold ended before the pause was verified");
+                }
+                let _ = send(pipe, &release);
+                error
+            })?;
+            reply["expires_in_seconds"] = renewed["expires_in_seconds"].clone();
+            reply["status"] = renewed["status"].clone();
+            if reply["status"]["paused"] == true {
+                return Ok(reply);
+            }
+        }
         if Instant::now() >= deadline {
-            send(pipe, &release)
-                .context("The pause was not verified in time, and its hold is still active")?;
-            bail!(
-                "The pause was not verified within {seconds} seconds (state: {}); the hold was released",
-                reply["status"]["state"].as_str().unwrap_or("unknown")
-            );
+            let state = reply["status"]["state"].as_str().unwrap_or("unknown");
+            let late =
+                format!("The pause was not verified within {seconds} seconds (state: {state})");
+            match send(pipe, &release) {
+                Ok(_) => bail!("{late}; the hold was released"),
+                Err(error) if ended(&error) => bail!("{late}; the hold had already ended"),
+                Err(error) => {
+                    return Err(error.context(format!("{late}; its hold may still be active")));
+                }
+            }
         }
         std::thread::sleep(poll);
         match send(pipe, &json!({"op": "status"})) {
@@ -611,7 +637,24 @@ fn run_named(pipe: &str, command: &Command, poll: Duration) -> Result<Value> {
             }
         }
     }
-    Ok(reply)
+}
+/// The running GamePause refused a request.
+#[derive(Debug)]
+struct Refused {
+    code: String,
+    message: String,
+}
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.message, self.code)
+    }
+}
+impl std::error::Error for Refused {}
+/// Whether the request failed because its hold no longer exists.
+fn ended(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<Refused>()
+        .is_some_and(|refused| refused.code == "unknown_token")
 }
 fn send(pipe: &str, request: &Value) -> Result<Value> {
     let reply = pipe::request(pipe, &request.to_string()).map_err(|error| {
@@ -623,13 +666,14 @@ fn send(pipe: &str, request: &Value) -> Result<Value> {
     })?;
     let reply: Value = serde_json::from_str(&reply).context("The hold interface sent no JSON")?;
     if reply["ok"] != true {
-        bail!(
-            "{} ({})",
-            reply["message"]
+        return Err(Refused {
+            code: reply["error"].as_str().unwrap_or("unknown").into(),
+            message: reply["message"]
                 .as_str()
-                .unwrap_or("The request was refused"),
-            reply["error"].as_str().unwrap_or("unknown")
-        );
+                .unwrap_or("The request was refused")
+                .into(),
+        }
+        .into());
     }
     Ok(reply)
 }

@@ -484,10 +484,9 @@ fn apply_tracked(
         | Action::NotificationPreferences { .. }
         | Action::Appearance(_)
         | Action::Disable => "Settings saved.".into(),
-        Action::Resume => "Manual hold released; normal recovery guards and delay apply.".into(),
-        Action::Doctor => "Read-only diagnostics finished; see Advanced provider details.".into(),
-        Action::CheckCustomEngine { .. } => "Custom engine configuration check finished.".into(),
-        Action::VerifyCustomEngine { .. } => "Custom engine live test finished.".into(),
+        Action::Resume => "The pause was ended. AI resumes when no game needs the GPU.".into(),
+        Action::Doctor => "Diagnostics finished. See Advanced > Diagnostics.".into(),
+        Action::CheckCustomEngine { .. } => "Configuration check finished.".into(),
         Action::PauseForGame { .. } => "Pausing AI for this game.".into(),
         _ => "Command completed.".into(),
     };
@@ -496,6 +495,12 @@ fn apply_tracked(
         Action::ConfirmedRestore { .. } | Action::RetryGameplayRestore
     );
     let verify = matches!(action, Action::Verify | Action::VerifyCustomEngine { .. });
+    // A single engine's test has its own report; the round-trip test's may be
+    // absent or from an earlier run.
+    let verify_custom_id = match &action {
+        Action::VerifyCustomEngine { id, .. } => Some(id.clone()),
+        _ => None,
+    };
     let doctor = matches!(action, Action::Doctor);
     let check_custom_id = match &action {
         Action::CheckCustomEngine { id, .. } => Some(id.clone()),
@@ -568,7 +573,11 @@ fn apply_tracked(
                 shared.commands.waiting = Some((id, Waiting::GameplayRestore(exclusions)));
             }
         } else if verify {
-            if let Some(report) = &shared.verify_report {
+            let report = match &verify_custom_id {
+                Some(engine) => shared.custom_verify_reports.get(engine).map(|(_, r)| r),
+                None => shared.verify_report.as_ref(),
+            };
+            if let Some(report) = report {
                 let summary = crate::dashboard::render_verify_report(report);
                 let outcome = if report.ok {
                     Outcome::Completed

@@ -1,5 +1,27 @@
 # Changelog
 
+## 2.8.2 - 2026-12-22
+
+**Fixes**
+
+- `--hold-acquire --wait` could report success after its own hold had expired or been ended, if AI was paused for another reason. It now confirms that the hold is still active before it returns, and the hold's time starts again at that point. The error messages say whether the hold was released, had already ended or may still be active.
+- **Test round-trip** for a custom engine or Basalt could stay on "Processing request..." or show an older result.
+- Waiting for a server to finish its work was reported as a failed command.
+- An invalid value in **Advanced** could make a background refresh throw away your unsaved edits, and a Basalt API key that was typed but not saved was lost when you switched pages. Both are now kept.
+- **Back to games** discarded unsaved edits without asking. It now asks first, as Escape does.
+- If a save was refused, the edits were no longer marked as unsaved. They now stay marked until a save succeeds.
+- Moving through a long game list with the arrow keys lost the selection at the edge of the visible rows. The list now scrolls with it.
+- Escape in an open menu also closed the page behind it.
+
+**Dashboard**
+
+- A pause held by another program names that program in the status card.
+- All pages in **Advanced** fit on one row at the default window size. Fields are larger and have clearer labels, and time settings show their unit.
+- Failure messages have a **Dismiss** button.
+- The empty space above the status title is gone, and several messages are in plainer language.
+
+Tested with automated tests, stand-in servers and off-screen rendering. No real pause, AI server or game was used, and the dashboard was not checked on a physical display. Settings and recovery formats are unchanged.
+
 ## 2.8.1 - 2026-12-20
 
 - Basalt has its own page under **Advanced > Basalt**, beside LM Studio, Ollama and Hermes. Turn it on, enter the server's address and API key, and save; the key is encrypted when you save. Servers set up in 2.8.0 appear there unchanged. **Custom engines** now lists only engines that GamePause stops and restarts.

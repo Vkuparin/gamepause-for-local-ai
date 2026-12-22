@@ -995,6 +995,15 @@ impl<B: Backend> Engine<B> {
             });
         }
     }
+    /// Why the last operation failed. Waiting for a response to finish is
+    /// progress: GamePause tries again by itself.
+    pub fn failure(&self) -> &str {
+        if self.activity == Activity::PartialFailure {
+            &self.last_error
+        } else {
+            ""
+        }
+    }
     pub fn attempt(&mut self, result: Result<()>, now: f64) {
         // Consume the flag so it reflects "the last operation was a restore
         // attempt" and never lingers into a later pause.

@@ -27,7 +27,8 @@ impl Dashboard {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 ui.set_min_width(ui.available_width());
                 let narrow = ui.available_width() < 780.0;
-                ui.horizontal(|ui| {
+                // Top-aligned: centred rows would push the text below the ring.
+                ui.horizontal_top(|ui| {
                     if ui.available_width() > 650.0 {
                         let (rect, _) = ui.allocate_exact_size(vec2(112.0, 112.0), Sense::hover());
                         design::ring(ui.painter(), rect, h.glyph, p);
@@ -201,11 +202,10 @@ impl Dashboard {
                                 push.min(vec2(118.0, 38.0)).show(ui, p).clicked()
                             })
                             .inner;
-                        if clicked {
-                            self.action(
-                                Action::AdvancedVisibility(!visible),
-                                "Advanced visibility",
-                            );
+                        if clicked && visible {
+                            self.leave_advanced(s);
+                        } else if clicked {
+                            self.action(Action::AdvancedVisibility(true), "Open Advanced");
                         }
                     });
                 });

@@ -39,7 +39,6 @@ impl Status {
         [title.into(), detail]
     }
 }
-/// "AI RUNNING" means GamePause is not holding AI paused. Idle residency is not polled.
 /// "18.4 GB" / "84 MB": one decimal for gigabytes, whole megabytes below.
 pub fn size(bytes: u64) -> String {
     const GB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -49,6 +48,7 @@ pub fn size(bytes: u64) -> String {
         format!("{} MB", (bytes as f64 / (1024.0 * 1024.0)).round().max(1.0))
     }
 }
+/// "AI RUNNING" means GamePause is not holding AI paused. Idle residency is not polled.
 pub fn status(s: &Shared) -> Status {
     use Activity::*;
     let activity = if s.verifying { Verifying } else { s.activity };
@@ -83,11 +83,8 @@ pub fn status(s: &Shared) -> Status {
             "You paused AI. Resume when you are ready.",
             Look::Paused,
         ),
-        Countdown => (
-            "AI PAUSED",
-            "Game closed. AI resumes shortly.",
-            Look::Paused,
-        ),
+        // Also follows the end of a manual pause or another program's hold.
+        Countdown => ("AI PAUSED", "AI resumes shortly.", Look::Paused),
         Capturing | Unloading | Restoring => ("LOADING", "Processing request...", Look::Loading),
         WaitingForInference => (
             "LOADING",
@@ -123,6 +120,17 @@ pub fn status(s: &Shared) -> Status {
                 s.active_games.len() - 1
             )
         }
+    });
+    // Without a game, name the program that is holding AI paused.
+    let game = game.or_else(|| {
+        let names = s
+            .external_holds
+            .as_ref()
+            .filter(|_| activity == ManualHold)?;
+        let mut rest = names.chars();
+        let short: String = rest.by_ref().take(48).collect();
+        let more = if rest.next().is_some() { "..." } else { "" };
+        Some(format!("Paused for {short}{more}"))
     });
     Status {
         title,

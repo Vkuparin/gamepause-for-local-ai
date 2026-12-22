@@ -1097,14 +1097,7 @@ fn run(
                 shared.commands.observe_engine(
                     engine.pause_verified(),
                     engine.pending(),
-                    if matches!(
-                        engine.activity,
-                        Activity::PartialFailure | Activity::WaitingForInference
-                    ) {
-                        &engine.last_error
-                    } else {
-                        ""
-                    },
+                    engine.failure(),
                     &engine.message,
                 );
             }

@@ -18,7 +18,7 @@ use crate::{
         Endpoint, Preset, PresetTemplate, ProbeValue, ReadyProbe, STARTUP_TIMEOUT_RANGE,
         STOP_TIMEOUT_RANGE, StopMethod,
     },
-    dashboard_theme::{self as design, CheckboxUi, Palette},
+    dashboard_theme::{self as design, CheckboxUi, FieldUi, Palette},
 };
 use eframe::egui::*;
 
@@ -91,7 +91,7 @@ impl CustomEngineEditor {
             });
             ui.horizontal_wrapped(|ui| {
                 ui.add(
-                    TextEdit::singleline(&mut self.bearer_input)
+                    design::text_field(&mut self.bearer_input)
                         .password(true)
                         .hint_text("Enter to set or replace"),
                 );
@@ -433,8 +433,7 @@ impl Dashboard {
                             ui.label(RichText::new(format!("{} — edit", profile.name)).strong());
                             ui.add_space(4.0);
 
-                            ui.label("Name");
-                            dirty |= ui.text_edit_singleline(&mut profile.name).changed();
+                            dirty |= ui.labelled_field("Name", &mut profile.name).changed();
 
                             if profile.preset == Preset::Basalt {
                                 ui.colored_label(
@@ -444,9 +443,12 @@ impl Dashboard {
                                 );
                             }
 
-                            ui.label("Engine program (.exe)");
+                            let label = ui.label("Engine program (.exe)");
                             ui.horizontal(|ui| {
-                                dirty |= ui.text_edit_singleline(&mut profile.target_exe).changed();
+                                dirty |= ui
+                                    .path_field(&mut profile.target_exe)
+                                    .labelled_by(label.id)
+                                    .changed();
                                 if ui.button("Browse...").clicked() {
                                     match browse(owner) {
                                         Ok(Some(path)) => {
@@ -461,10 +463,11 @@ impl Dashboard {
                                 }
                             });
 
-                            ui.label("Startup script (.bat, .cmd, .ps1, .exe)");
+                            let label = ui.label("Startup script (.bat, .cmd, .ps1, .exe)");
                             ui.horizontal(|ui| {
                                 dirty |= ui
-                                    .text_edit_singleline(&mut profile.launcher.path)
+                                    .path_field(&mut profile.launcher.path)
+                                    .labelled_by(label.id)
                                     .changed();
                                 if ui.button("Browse...").clicked() {
                                     match browse_launcher(owner) {
@@ -525,9 +528,10 @@ impl Dashboard {
 
                             match &mut profile.stop {
                                 Some(StopMethod::Command { path, working_dir }) => {
-                                    ui.label("Stop script");
+                                    let label = ui.label("Stop script");
                                     ui.horizontal(|ui| {
-                                        dirty |= ui.text_edit_singleline(path).changed();
+                                        dirty |=
+                                            ui.path_field(path).labelled_by(label.id).changed();
                                         if ui.button("Browse...").clicked() {
                                             match browse_launcher(owner) {
                                                 Ok(Some(picked)) => {
@@ -580,7 +584,7 @@ impl Dashboard {
                                 ui.label("Launcher working directory");
                                 if ui
                                     .add(
-                                        TextEdit::singleline(&mut self.custom_editor.working_dir)
+                                        design::text_field(&mut self.custom_editor.working_dir)
                                             .hint_text("Same folder as launcher"),
                                     )
                                     .changed()
@@ -600,7 +604,7 @@ impl Dashboard {
                                     ui.label("Stop script working directory");
                                     if ui
                                         .add(
-                                            TextEdit::singleline(
+                                            design::text_field(
                                                 &mut self.custom_editor.stop_working_dir,
                                             )
                                             .hint_text("Same folder as stop script"),
@@ -621,7 +625,7 @@ impl Dashboard {
                                 ui.label("Local HTTP endpoint (optional, e.g. 127.0.0.1:8080)");
                                 if ui
                                     .add(
-                                        TextEdit::singleline(&mut self.custom_editor.endpoint_addr)
+                                        design::text_field(&mut self.custom_editor.endpoint_addr)
                                             .hint_text("None"),
                                     )
                                     .changed()
@@ -661,16 +665,13 @@ impl Dashboard {
                                         .changed();
                                     if self.custom_editor.busy_enabled {
                                         ui.label("Busy probe path (e.g. /metrics)");
-                                        busy_changed |= ui
-                                            .text_edit_singleline(&mut self.custom_editor.busy_path)
-                                            .changed();
+                                        busy_changed |=
+                                            ui.field(&mut self.custom_editor.busy_path).changed();
                                         ui.label(
                                             "Count field paths (dot-separated, comma-separated)",
                                         );
                                         busy_changed |= ui
-                                            .text_edit_singleline(
-                                                &mut self.custom_editor.busy_fields_text,
-                                            )
+                                            .field(&mut self.custom_editor.busy_fields_text)
                                             .changed();
                                     }
                                     if busy_changed {
@@ -713,18 +714,13 @@ impl Dashboard {
                                         });
                                     if self.custom_editor.ready_mode > 0 {
                                         ui.label("Readiness probe path (e.g. /health)");
-                                        ready_changed |= ui
-                                            .text_edit_singleline(
-                                                &mut self.custom_editor.ready_path,
-                                            )
-                                            .changed();
+                                        ready_changed |=
+                                            ui.field(&mut self.custom_editor.ready_path).changed();
                                     }
                                     if self.custom_editor.ready_mode == 2 {
                                         ui.label("JSON field path (dot-separated)");
                                         ready_changed |= ui
-                                            .text_edit_singleline(
-                                                &mut self.custom_editor.ready_field_text,
-                                            )
+                                            .field(&mut self.custom_editor.ready_field_text)
                                             .changed();
                                         let type_labels = ["Boolean", "Integer", "Text"];
                                         ComboBox::from_id_salt((
@@ -771,9 +767,7 @@ impl Dashboard {
                                             }
                                             _ => {
                                                 ready_changed |= ui
-                                                    .text_edit_singleline(
-                                                        &mut self.custom_editor.ready_text,
-                                                    )
+                                                    .field(&mut self.custom_editor.ready_text)
                                                     .changed();
                                             }
                                         }
@@ -970,7 +964,7 @@ impl Dashboard {
                     ui.horizontal_wrapped(|ui| {
                         ui.label("Engine version (optional for diagnostics)");
                         ui.add(
-                            TextEdit::singleline(&mut self.custom_editor.engine_version)
+                            design::text_field(&mut self.custom_editor.engine_version)
                                 .hint_text("e.g. basalt 0.x"),
                         );
                         if ui.button("Copy diagnostic summary").clicked() {

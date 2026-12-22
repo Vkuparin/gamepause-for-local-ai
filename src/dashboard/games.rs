@@ -3,7 +3,7 @@
 
 use super::{
     Dashboard, Modal, Page,
-    game_rules::{exclude_executable, set_ask, set_ignored},
+    game_rules::{exclude_executable, program_name, set_ask, set_ignored},
     view_data::{Row, rows, running_executable, sort_rows},
 };
 use crate::{
@@ -101,6 +101,13 @@ impl Dashboard {
             let wide = ui.available_width() > 740.0;
             let mut selected = self.selected.clone();
             let mut sort = self.sort;
+            let reveal = self.reveal.take().and_then(|(path, frames)| {
+                let row = entries
+                    .iter()
+                    .position(|r| canonical(&r.path) == canonical(&path))?;
+                Some((row, frames))
+            });
+            let mut moved = None;
             let mut toggled = None;
             // The row closures borrow the cache; details reuse it afterwards.
             let mut icons = std::mem::take(&mut self.icons);
@@ -146,6 +153,9 @@ impl Dashboard {
                     } else {
                         190.0
                     }));
+                    if let Some((row, _)) = reveal {
+                        table = table.scroll_to_row(row, None).animate_scrolling(false);
+                    }
                     let mut edges = Vec::new();
                     let mut heading = |ui: &mut Ui, column: usize, label: &str| {
                         if column > 0 {
@@ -297,6 +307,9 @@ impl Dashboard {
                                     selected = Some(entry.path.clone());
                                 }
                                 let response = row.response();
+                                if reveal.is_some_and(|(row, _)| row == index) {
+                                    response.request_focus();
+                                }
                                 let mut rect = response.rect;
                                 rect.max.x = rect.max.x.min(right - 1.0);
                                 if selected
@@ -339,6 +352,7 @@ impl Dashboard {
                                             .clamp(0, entries.len().saturating_sub(1) as isize)
                                             as usize;
                                         selected = Some(entries[next].path.clone());
+                                        moved = selected.clone();
                                     }
                                     if ui_input_arrow(&response) {
                                         selected = Some(entry.path.clone());
@@ -357,6 +371,14 @@ impl Dashboard {
             self.icons = icons;
             self.selected = selected;
             self.sort = sort;
+            // The coming frames scroll the row into view and focus it.
+            self.reveal = moved.map(|path| (path, 2)).or_else(|| {
+                let (row, frames) = reveal.filter(|(_, frames)| *frames > 1)?;
+                Some((entries[row].path.clone(), frames - 1))
+            });
+            if self.reveal.is_some() {
+                ui.ctx().request_repaint();
+            }
             if let Some((path, on)) = toggled {
                 let mut c = s.config.clone();
                 set_ignored(&mut c, &path, !on);
@@ -481,7 +503,7 @@ impl Dashboard {
                 {
                     if self.page == Page::Running {
                         self.modal = Some(Modal::Add {
-                            name: row.name.trim_end_matches(".exe").into(),
+                            name: program_name(&row.path),
                             path: row.path.clone(),
                             auto: true,
                         });

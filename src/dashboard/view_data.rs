@@ -287,6 +287,8 @@ pub(super) fn provider_status(s: &Shared) -> Vec<(String, &'static str, Tone)> {
             (Some(State::Paused | State::Restored), _) if api_hold => {
                 if note.contains("not running") {
                     ("Not running", Tone::Neutral)
+                } else if note.contains("released its hold") {
+                    ("Not paused", Tone::Neutral)
                 } else if note.contains("another controller") {
                     ("Held by another controller", Tone::Neutral)
                 } else if state == Some(State::Paused) {
@@ -295,7 +297,10 @@ pub(super) fn provider_status(s: &Shared) -> Vec<(String, &'static str, Tone)> {
                     ("Accepting requests", Tone::Success)
                 }
             }
-            (Some(State::Failed), _) => ("Recovery required", Tone::Error),
+            (Some(State::Failed), _) if report.is_some_and(|r| r.pending) => {
+                ("Recovery required", Tone::Error)
+            }
+            (Some(State::Failed), _) => ("Something went wrong", Tone::Error),
             (Some(State::Deferred), _) => ("Waiting for inference", Tone::Busy),
             (Some(State::Pausing), _) => ("Pausing", Tone::Busy),
             (Some(State::Restoring), _) => ("Starting", Tone::Busy),

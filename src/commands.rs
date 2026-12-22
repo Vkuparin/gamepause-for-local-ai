@@ -8,6 +8,18 @@ pub enum Outcome {
     Cancelled,
     Failed,
 }
+impl Outcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Requested => "requested",
+            Self::Working => "in progress",
+            Self::Completed => "completed",
+            Self::NoChange => "no change",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+        }
+    }
+}
 #[derive(Clone, Debug)]
 pub struct CommandResult {
     pub id: u64,

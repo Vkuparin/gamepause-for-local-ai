@@ -8,7 +8,7 @@ use crate::{
     app::Shared,
     config::{Config, Provider},
     custom_engine::{CustomProfile, Endpoint, Preset, PresetTemplate, STARTUP_TIMEOUT_RANGE},
-    dashboard_theme::{CheckboxUi, Palette},
+    dashboard_theme::{self as design, CheckboxUi, FieldUi, Palette},
 };
 use eframe::egui::*;
 
@@ -33,9 +33,12 @@ impl BasaltEditor {
         self.clear_sensitive();
         self.synced = None;
     }
-    #[cfg(test)]
     pub(super) fn has_typed_key(&self) -> bool {
         !self.key.is_empty()
+    }
+    #[cfg(test)]
+    pub(super) fn type_key(&mut self, key: &str) {
+        self.key = key.into();
     }
     fn select(&mut self, id: String) {
         self.selected = Some(id);
@@ -112,7 +115,8 @@ impl Dashboard {
         if list.len() > 1 {
             ui.horizontal_wrapped(|ui| {
                 for (other, name) in &list {
-                    if ui.selectable_label(*other == id, name).clicked() && *other != id {
+                    if design::chip(ui, name, *other == id, p).clicked() && *other != id {
+                        self.keep_basalt_key();
                         self.basalt_editor.select(other.clone());
                     }
                 }
@@ -151,7 +155,7 @@ impl Dashboard {
                 let label = ui.label("Server address (Basalt itself, not a proxy)");
                 if ui
                     .add(
-                        TextEdit::singleline(&mut self.basalt_editor.address)
+                        design::text_field(&mut self.basalt_editor.address)
                             .hint_text("127.0.0.1:8080"),
                     )
                     .labelled_by(label.id)
@@ -170,7 +174,7 @@ impl Dashboard {
             let label = ui.label("API key");
             typed_key = ui
                 .add(
-                    TextEdit::singleline(&mut self.basalt_editor.key)
+                    design::text_field(&mut self.basalt_editor.key)
                         .password(true)
                         .hint_text(if has_key {
                             "Saved. Type a new key to replace it"
@@ -190,11 +194,7 @@ impl Dashboard {
                 ui.label("If the server restarts during a game, GamePause pauses it again. A server started after the game is not paused.");
             });
             ui.collapsing("More options", |ui| {
-                let label = ui.label("Name");
-                changed |= ui
-                    .text_edit_singleline(&mut profile.name)
-                    .labelled_by(label.id)
-                    .changed();
+                changed |= ui.labelled_field("Name", &mut profile.name).changed();
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Reload timeout (seconds, at least 120 is always allowed)");
                     changed |= ui
@@ -213,6 +213,7 @@ impl Dashboard {
                             let mut another = new_server(&self.edit_config);
                             if let Provider::Custom { id, profile, .. } = &mut another {
                                 profile.name = format!("Basalt {}", list.len() + 1);
+                                self.keep_basalt_key();
                                 self.basalt_editor.select(id.clone());
                             }
                             self.edit_config.providers.push(another);
@@ -270,6 +271,14 @@ impl Dashboard {
         }
     }
 
+    /// Before the page or server on screen changes: a typed key stays part of
+    /// the unsaved edits, encrypted, instead of being dropped without a word.
+    pub(super) fn keep_basalt_key(&mut self) {
+        if let Err(error) = self.seal_basalt_key() {
+            self.validation = format!("The typed API key was not kept: {error:#}");
+            self.basalt_editor.clear_sensitive();
+        }
+    }
     /// Move a typed key into the draft, encrypted. Called when saving.
     pub(super) fn seal_basalt_key(&mut self) -> anyhow::Result<()> {
         if self.basalt_editor.key.is_empty() {

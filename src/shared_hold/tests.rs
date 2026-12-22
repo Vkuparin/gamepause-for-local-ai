@@ -241,6 +241,68 @@ fn programs_reach_the_interface_through_the_pipe() {
 }
 
 #[test]
+fn a_waiting_program_is_told_the_truth_about_its_hold() {
+    let name = format!(r"\\.\pipe\{}", unique("GamePause.Test"));
+    let registry = Arc::new(registry());
+    let _server = Server::start_named(registry.clone(), name.clone(), || ()).unwrap();
+    let poll = Duration::from_millis(5);
+    let acquire = |wait| Command::Acquire {
+        name: "Renderer".into(),
+        reason: None,
+        ttl: Some(60),
+        pid: None,
+        wait: Some(wait),
+    };
+    let paused = |registry: &Registry| {
+        registry.publish(
+            Activity::ManualHold,
+            View {
+                paused: true,
+                generation: registry.generation(),
+                ..managing()
+            },
+        );
+    };
+    let until_held = |registry: &Registry| {
+        while !registry.active() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    // Verified while the hold lives: the answer carries a working token.
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| run_named(&name, &acquire(30), poll));
+        until_held(&registry);
+        paused(&registry);
+        let reply = waiting.join().unwrap().unwrap();
+        assert_eq!(reply["status"]["paused"], true);
+        assert_eq!(reply["expires_in_seconds"], 60);
+        let token = reply["token"].as_str().unwrap().into();
+        run_named(&name, &Command::Release { token }, poll).unwrap();
+    });
+    // The user resumed AI during the wait, and AI is paused again for
+    // something else: this program does not hold it.
+    registry.publish(Activity::Watching, managing());
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| run_named(&name, &acquire(30), poll));
+        until_held(&registry);
+        registry.clear();
+        paused(&registry);
+        let error = format!("{:#}", waiting.join().unwrap().unwrap_err());
+        assert!(error.contains("ended before the pause"), "{error}");
+        assert!(error.contains("unknown_token"), "{error}");
+    });
+    // Ended during a wait that ran out: nothing is left active.
+    registry.publish(Activity::Watching, managing());
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| run_named(&name, &acquire(1), poll));
+        until_held(&registry);
+        registry.clear();
+        let error = format!("{:#}", waiting.join().unwrap().unwrap_err());
+        assert!(error.contains("had already ended"), "{error}");
+    });
+}
+
+#[test]
 fn a_stalled_program_does_not_block_the_next_one() {
     let name = format!(r"\\.\pipe\{}", unique("GamePause.Test"));
     let _server = Server::start_named(Arc::new(registry()), name.clone(), || ()).unwrap();

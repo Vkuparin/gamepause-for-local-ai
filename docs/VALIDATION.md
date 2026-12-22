@@ -12,6 +12,10 @@
 
 Using another version? **Advanced > Diagnostics** shows what GamePause can see, and a [report](https://github.com/Vkuparin/gamepause-for-local-ai/issues) with that output helps extend this table.
 
+## 2.8.2 dashboard and hold fixes - 2026-12-22
+
+**Not exercised live.** No real pause, AI server, GPU or game was used. New automated tests cover the waiting hold client over a real named pipe, tracked round-trip results, kept drafts and API keys, refused saves, leaving Advanced with edits, keyboard movement through a long table, and dismissed messages. The dashboard pages were rendered in an isolated window with fictional state at 1114 and 620 pixels wide. The still-to-verify list below is unchanged.
+
 ## Basalt API holds and the shared hold interface - 2026-12-19
 
 **Not exercised live.** No real Basalt server, GPU, game or model was used. The API contract was read from Basalt 0.10.0's documentation and source and reproduced by an in-process HTTP server (`custom_engine/fake_basalt.rs`).

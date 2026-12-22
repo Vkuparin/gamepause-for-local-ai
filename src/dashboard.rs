@@ -93,7 +93,7 @@ enum Modal {
     },
     ReplaceLM(crate::lmstudio::LoadoutOffer),
     Help,
-    /// Escape was pressed in Advanced with unsaved edits.
+    /// Leaving Advanced with unsaved edits.
     Discard,
 }
 struct Dashboard {
@@ -106,6 +106,9 @@ struct Dashboard {
     query: String,
     selected: Option<String>,
     sort: (usize, bool),
+    /// A row the arrow keys moved to, to scroll to and focus, and for how many
+    /// more frames: scrolling gives the rows new ids, which drops the focus.
+    reveal: Option<(String, u8)>,
     modal: Option<Modal>,
     modal_active: bool,
     owner: HWND,
@@ -146,6 +149,7 @@ impl Dashboard {
             query: String::new(),
             selected: None,
             sort: (0, true),
+            reveal: None,
             modal: None,
             modal_active: false,
             owner: null_mut(),
@@ -252,12 +256,12 @@ impl Dashboard {
                 // take everything else from the saved settings.
                 match rebase_draft(&self.edit_base, &self.edit_config, &s.config) {
                     Some(merged) => {
-                        self.dirty = merged != s.config;
+                        // A typed key joins the draft only when it is sealed.
+                        self.dirty = merged != s.config || self.basalt_editor.has_typed_key();
                         self.edit_config = merged;
                     }
                     None => {
-                        self.edit_config = s.config.clone();
-                        self.dirty = false;
+                        self.discard_draft(s);
                         self.validation =
                             "Saved settings changed. Review them before editing again.".into();
                     }
@@ -274,10 +278,7 @@ impl Dashboard {
             .latest
             .as_ref()
             .map_or_else(String::new, |result| {
-                format!(
-                    "\nCommand #{}: {:?}  {}",
-                    result.id, result.outcome, result.message
-                )
+                format!("\nCommand {}: {}", result.outcome.label(), result.message)
             });
         self.log.record(format!(
             "{}\n{}{}",
@@ -285,16 +286,19 @@ impl Dashboard {
             summary.ai_text(),
             command
         ));
-        if ctx.input(|i| i.key_pressed(Key::F1)) {
+        // Help never replaces an open dialog and what was typed in it.
+        if self.modal.is_none() && ctx.input(|i| i.key_pressed(Key::F1)) {
             self.modal = Some(Modal::Help);
         }
-        if self.modal.is_none() && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        // An open list or menu takes Escape for itself.
+        if self.modal.is_none()
+            && !Popup::is_any_open(ctx)
+            && ctx.input(|i| i.key_pressed(Key::Escape))
+        {
             if self.page == Page::Activity || !s.config.advanced_settings_visible {
                 self.set_page(Page::Games);
-            } else if self.dirty {
-                self.modal = Some(Modal::Discard);
             } else {
-                self.action(Action::AdvancedVisibility(false), "Close Advanced");
+                self.leave_advanced(s);
             }
         }
         TopBottomPanel::bottom("footer")
@@ -401,10 +405,7 @@ impl Dashboard {
                                     ui.add_enabled_ui(!s.commands.settings_pending, |ui| {
                                         if ui.button("Add as game").clicked() {
                                             self.modal = Some(Modal::Add {
-                                                name: name
-                                                    .trim_end_matches(".exe")
-                                                    .trim_end_matches(".EXE")
-                                                    .into(),
+                                                name: game_rules::program_name(path),
                                                 path: path.clone(),
                                                 auto: true,
                                             });
@@ -445,6 +446,10 @@ impl Dashboard {
                         .show(ui, |ui| {
                             ui.set_max_width((ctx.content_rect().width() - 60.0).min(700.0));
                             ui.add(Label::new(message).wrap());
+                            // A failure stays until it is read, not until the next command.
+                            if error && ui.button("Dismiss").clicked() {
+                                self.toast.dismiss(s);
+                            }
                         });
                 });
             if !error

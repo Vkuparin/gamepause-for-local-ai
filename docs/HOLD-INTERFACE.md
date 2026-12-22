@@ -23,7 +23,7 @@ The interface offers nothing else: no commands, paths, settings or model control
 | `--hold-renew TOKEN` | Extend the hold. Option: `--ttl SECONDS` from now |
 | `--hold-release TOKEN` | End the hold |
 
-With `--wait`, acquire returns only after the pause is verified. If that does not happen in time, the hold is released again and the command fails.
+With `--wait`, acquire returns only after the pause is verified and the hold is confirmed to be still yours. The `--ttl` time starts again at that point. If the pause is not verified in time, the hold is released again and the command fails. It also fails if the hold expired or the user resumed AI while it waited. The message says whether the hold was released, had already ended or may still be active.
 
 ```powershell
 $gamepause = "$env:LOCALAPPDATA\Programs\GamePause\GamePause.exe"

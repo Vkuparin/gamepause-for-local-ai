@@ -34,7 +34,7 @@ Extract the whole ZIP into a permanent directory. Run `GamePause.exe`. It is a s
 
 ## LM Studio configuration
 
-GamePause searches `PATH` and standard CLI locations. GamePause stays running and retries if the CLI is unavailable. Install/bootstrap it through LM Studio; for an unusual installation, choose the file under **Advanced > LM Studio > lms executable > Browse...**. When editing `config.json` by hand, update `connection` inside the existing `lmstudio` provider entry, preserving its ID and enabled choice:
+GamePause searches `PATH` and standard CLI locations. GamePause stays running and retries if the CLI is unavailable. Install/bootstrap it through LM Studio; for an unusual installation, choose the file under **Advanced > LM Studio > LM Studio command-line tool (lms.exe) > Browse...**. When editing `config.json` by hand, update `connection` inside the existing `lmstudio` provider entry, preserving its ID and enabled choice:
 
 ```json
 "connection": {
@@ -44,7 +44,7 @@ GamePause searches `PATH` and standard CLI locations. GamePause stays running an
 }
 ```
 
-An already-running server port is detected automatically. The **Loopback API address** field under Advanced > LM Studio selects the port used when GamePause opens a temporary server. Only `localhost` and `127.0.0.1` are accepted. If REST authentication is enabled, provide `GAMEPAUSE_LM_API_TOKEN` in the app's environment. Never share the token. Internal WebSocket compatibility is checked separately; a REST token does not guarantee internal control access.
+An already-running server port is detected automatically. The **Server address on this PC** field under Advanced > LM Studio selects the port used when GamePause opens a temporary server. Only `localhost` and `127.0.0.1` are accepted. If REST authentication is enabled, provide `GAMEPAUSE_LM_API_TOKEN` in the app's environment. Never share the token. Internal WebSocket compatibility is checked separately; a REST token does not guarantee internal control access.
 
 ## Upgrade and uninstall
 

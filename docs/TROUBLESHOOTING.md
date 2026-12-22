@@ -39,7 +39,7 @@ Select its game entry and click **Ignore selected**. Advanced exclusions also su
 
 Verify **Automatically pause AI while gaming** is checked and the game is enabled. Keep LM Studio open; its server is handled automatically. Diagnostics should show the LM Studio CLI version and server state. Busy inference/queued requests defer capture; retry occurs after the backoff interval. A capture failure leaves models loaded and reports the error.
 
-If the CLI is missing, install/bootstrap it in LM Studio or choose the file under **Advanced > LM Studio > lms executable**. GamePause stays running and looks again every 30 seconds. Native API or WebSocket failures can indicate a port, token, server, or LM Studio protocol compatibility problem. Upgrading LM Studio may require an updated GamePause version.
+If the CLI is missing, install/bootstrap it in LM Studio or choose the file under **Advanced > LM Studio > LM Studio command-line tool (lms.exe)**. GamePause stays running and looks again every 30 seconds. Native API or WebSocket failures can indicate a port, token, server, or LM Studio protocol compatibility problem. Upgrading LM Studio may require an updated GamePause version.
 
 ## AI does not restore
 

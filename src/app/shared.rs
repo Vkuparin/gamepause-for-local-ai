@@ -332,7 +332,7 @@ pub fn request_check_custom(
         if !shared.config.advanced_settings_visible {
             shared.commands.local(
                 Outcome::Failed,
-                "Advanced settings is hidden; show it before checking custom engines.",
+                "Advanced settings is hidden; show it before checking the configuration.",
             );
             return;
         }
@@ -351,19 +351,19 @@ pub fn request_check_custom(
         {
             shared.commands.local(
                 Outcome::Failed,
-                "Save this custom engine profile before checking configuration.",
+                "Save these settings before checking the configuration.",
             );
             return;
         }
         if !shared.custom_check_pending.insert(profile_id.clone()) {
             shared.commands.local(
                 Outcome::NoChange,
-                "A configuration check for this custom engine is already running.",
+                "A configuration check is already running.",
             );
             return;
         }
         shared.settings_error.clear();
-        let id = shared.commands.begin("Check custom engine requested.");
+        let id = shared.commands.begin("Configuration check requested.");
         if tx
             .send(Action::Tracked {
                 id,
@@ -394,14 +394,14 @@ pub fn request_verify_custom(
             shared.settings_error.clear();
             shared.commands.local(
                 Outcome::Failed,
-                "Custom engine live test unavailable: save and enable the profile, close games, \
-                 finish recovery, and wait for active detection.",
+                "Test unavailable: save and turn on this server, close games, finish recovery, \
+                 and wait for active detection.",
             );
             return;
         }
         shared.settings_error.clear();
         shared.verifying = true;
-        let id = shared.commands.begin("Test custom engine requested.");
+        let id = shared.commands.begin("Pause and restore test requested.");
         if tx
             .send(Action::Tracked {
                 id,

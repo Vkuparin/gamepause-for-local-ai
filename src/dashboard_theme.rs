@@ -656,6 +656,55 @@ pub fn button(ui: &mut Ui, text: &str, kind: Icon, primary: bool, palette: Palet
         .show(ui, palette)
 }
 
+/// One entry of the Advanced page navigation. Compact, so all pages share a row.
+pub fn chip(ui: &mut Ui, text: &str, selected: bool, palette: Palette) -> Response {
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        FontId::proportional(16.5),
+        Color32::PLACEHOLDER,
+    );
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(galley.size().x + 24.0, 34.0), Sense::click());
+    let enabled = ui.is_enabled();
+    response
+        .widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, enabled, selected, text));
+    if ui.is_rect_visible(rect) {
+        let focus = response.has_focus();
+        let hot = enabled && (response.hovered() || focus);
+        let painter = ui.painter();
+        if selected || hot {
+            painter.rect(
+                rect,
+                RADIUS,
+                if selected {
+                    palette.selected
+                } else {
+                    palette.elevated
+                },
+                Stroke::new(
+                    if focus { 2.0_f32 } else { 1.0 },
+                    if selected || focus {
+                        palette.accent
+                    } else {
+                        palette.border
+                    },
+                ),
+                StrokeKind::Inside,
+            );
+        }
+        painter.galley(
+            rect.center() - galley.size() / 2.0,
+            galley,
+            if selected {
+                palette.selected_text
+            } else {
+                palette.text
+            },
+        );
+    }
+    response
+}
+
 /// A page tab joined to the panel below it.
 pub fn tab(ui: &mut Ui, text: &str, kind: Icon, selected: bool, palette: Palette) -> Response {
     let galley = ui.painter().layout_no_wrap(
@@ -798,6 +847,32 @@ impl Widget for Checkbox<'_> {
             ui.add(egui::Checkbox::new(self.checked, self.label))
         })
         .inner
+    }
+}
+/// A single-line text field as tall as the buttons beside it.
+pub fn text_field(text: &mut String) -> TextEdit<'_> {
+    TextEdit::singleline(text)
+        .margin(Margin::symmetric(10, 8))
+        .desired_width(420.0)
+}
+pub trait FieldUi {
+    fn field(&mut self, text: &mut String) -> Response;
+    /// A field for a file path, leaving room for the Browse button beside it.
+    fn path_field(&mut self, text: &mut String) -> Response;
+    /// A field under its label, tied together for screen readers.
+    fn labelled_field(&mut self, label: &str, text: &mut String) -> Response;
+}
+impl FieldUi for Ui {
+    fn field(&mut self, text: &mut String) -> Response {
+        self.add(text_field(text))
+    }
+    fn path_field(&mut self, text: &mut String) -> Response {
+        let width = (self.available_width() - 124.0).clamp(160.0, 720.0);
+        self.add(text_field(text).desired_width(width))
+    }
+    fn labelled_field(&mut self, label: &str, text: &mut String) -> Response {
+        let label = self.label(label);
+        self.field(text).labelled_by(label.id)
     }
 }
 pub trait CheckboxUi {

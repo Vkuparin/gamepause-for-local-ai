@@ -5,7 +5,7 @@ use super::{Dashboard, Modal, SettingsPage, native::browse};
 use crate::{
     app::{Action, Shared},
     config::Config,
-    dashboard_theme::{self as design, CheckboxUi, Icon, Palette},
+    dashboard_theme::{self as design, CheckboxUi, FieldUi, Icon, Palette},
     tray,
 };
 use eframe::egui::*;
@@ -13,7 +13,9 @@ use eframe::egui::*;
 /// the draft did not touch follows the saved settings, and one it did touch
 /// stays as typed. Providers are merged by stable `id` (never array index) so
 /// adding, removing or reordering custom engines never misapplies edits.
-/// Returns `None` when the result is not a valid configuration.
+/// Returns `None` when both sides changed in ways that do not fit together. A
+/// draft that is not valid yet, such as a half-typed address, is kept: saving
+/// it is refused until it is complete.
 pub(super) fn rebase_draft(base: &Config, draft: &Config, saved: &Config) -> Option<Config> {
     use serde_json::Value;
     fn merge_providers(base: &[Value], draft: &[Value], saved: &[Value]) -> Option<Value> {
@@ -100,13 +102,26 @@ pub(super) fn rebase_draft(base: &Config, draft: &Config, saved: &Config) -> Opt
         merged_v["providers"] = merge_providers(b, d, s)?;
     }
     let merged: Config = serde_json::from_value(merged_v).ok()?;
-    merged.validate().ok()?;
+    if merged.validate().is_err() && draft.validate().is_ok() {
+        return None;
+    }
     Some(merged)
 }
-fn numeric(ui: &mut Ui, label: &str, value: &mut f64, dirty: &mut bool) {
+/// A duration in seconds, from the smallest accepted value up to a day.
+fn seconds(ui: &mut Ui, label: &str, value: &mut f64, min: f64, dirty: &mut bool) {
     ui.horizontal_wrapped(|ui| {
-        ui.label(label);
-        *dirty |= ui.add(DragValue::new(value).speed(0.5)).changed();
+        let label = ui.label(label);
+        *dirty |= ui
+            .add(
+                DragValue::new(value)
+                    .speed(0.5)
+                    .range(min..=86400.0)
+                    .max_decimals(1)
+                    .suffix(" s"),
+            )
+            .labelled_by(label.id)
+            .on_hover_text("Drag to change, or click to type.")
+            .changed();
     });
 }
 fn string_list(ui: &mut Ui, label: &str, list: &mut Vec<String>, dirty: &mut bool) {
@@ -115,8 +130,8 @@ fn string_list(ui: &mut Ui, label: &str, list: &mut Vec<String>, dirty: &mut boo
         for (index, value) in list.iter_mut().enumerate() {
             ui.push_id((label, index), |ui| {
                 ui.horizontal(|ui| {
-                    *dirty |= ui.text_edit_singleline(value).changed();
-                    if ui.small_button("Remove").clicked() {
+                    *dirty |= ui.path_field(value).changed();
+                    if ui.button("Remove").clicked() {
                         remove = Some(index);
                     }
                 });
@@ -137,12 +152,14 @@ impl Dashboard {
         ui.heading("Advanced settings");
         ui.colored_label(
             p.muted,
-            "Settings are saved atomically. Recovery keeps its original provider routes.",
+            "Edits apply when you save them. Notification and appearance choices apply at once.",
         );
         ui.add_space(design::GAP);
-        p.card().show(ui, |ui| {
+        p.card().inner_margin(8).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                ui.spacing_mut().interact_size.y = 34.0;
                 for (page, label) in [
                     (SettingsPage::General, "General"),
                     (SettingsPage::Detection, "Detection"),
@@ -155,16 +172,13 @@ impl Dashboard {
                     (SettingsPage::Recovery, "Recovery"),
                     (SettingsPage::Diagnostics, "Diagnostics"),
                 ] {
-                    if ui
-                        .selectable_label(self.settings_page == page, label)
-                        .clicked()
+                    if design::chip(ui, label, self.settings_page == page, p).clicked()
+                        && self.settings_page != page
                     {
-                        if self.settings_page != page {
-                            self.custom_editor.clear_sensitive();
-                            self.basalt_editor.clear_sensitive();
-                        }
-                        self.settings_page = page;
                         self.validation.clear();
+                        self.custom_editor.clear_sensitive();
+                        self.keep_basalt_key();
+                        self.settings_page = page;
                     }
                 }
             });
@@ -188,8 +202,8 @@ impl Dashboard {
                         });
                         if appearance!=s.config.appearance {self.action(Action::Appearance(appearance),"Appearance");}
                         ui.colored_label(p.muted,"High contrast follows Windows colors. Closing the window keeps GamePause in the tray.");
-                        ui.add_space(8.0);ui.label("Pause AI / Resume AI shortcut");
-                        self.dirty |= ui.add(TextEdit::singleline(&mut self.edit_config.pause_hotkey).hint_text("None, for example Ctrl+Alt+P")).changed();
+                        ui.add_space(8.0);let label=ui.label("Pause AI / Resume AI shortcut");
+                        self.dirty |= ui.add(design::text_field(&mut self.edit_config.pause_hotkey).hint_text("None, for example Ctrl+Alt+P")).labelled_by(label.id).changed();
                         ui.colored_label(p.muted,"Works everywhere, including in games. Needs Ctrl, Alt or Win plus one key. Leave empty for no shortcut.");
                         self.save_bar(ui,s,p);
                         if ui.button("Keyboard help").clicked(){self.modal=Some(Modal::Help);}
@@ -197,10 +211,10 @@ impl Dashboard {
                     SettingsPage::Detection=> {
                         ui.heading("Game detection");
                         ui.colored_label(p.muted,"Launcher metadata and registered paths identify games. Running apps helps you add missed executables.");
-                        numeric(ui,"Process poll interval (seconds)",&mut self.edit_config.poll_seconds,&mut self.dirty);
+                        seconds(ui,"Look for running games every",&mut self.edit_config.poll_seconds,0.5,&mut self.dirty);
                         self.dirty |= ui.styled_checkbox(&mut self.edit_config.suggest_unknown_games,"Point out fullscreen programs that look like games").changed();
                         ui.colored_label(p.muted,"A suggestion only: AI is never paused for a program until you add it.");
-                        numeric(ui,"Discovery interval (seconds)",&mut self.edit_config.discovery_seconds,&mut self.dirty);
+                        seconds(ui,"Look for newly installed games every",&mut self.edit_config.discovery_seconds,10.0,&mut self.dirty);
                         string_list(ui,"Additional game folders",&mut self.edit_config.game_roots,&mut self.dirty);
                         string_list(ui,"Steam roots",&mut self.edit_config.steam_roots,&mut self.dirty);
                         string_list(ui,"Epic manifest folders",&mut self.edit_config.epic_manifest_dirs,&mut self.dirty);
@@ -215,9 +229,9 @@ impl Dashboard {
                         ui.add_enabled_ui(editable,|ui| {
                             if let Some(crate::config::Provider::LMStudio{enabled,connection,..})=self.edit_config.providers.iter_mut().find(|p|p.kind()==crate::provider::Kind::LMStudio) {
                                 self.dirty |= ui.styled_checkbox(enabled,"Enable LM Studio control").changed();
-                                ui.label("Loopback API address");self.dirty |= ui.text_edit_singleline(&mut connection.endpoint).changed();
-                                ui.label("lms executable");
-                                ui.horizontal(|ui| {self.dirty|=ui.text_edit_singleline(&mut connection.lms_path).changed();if ui.button("Browse...").clicked(){match browse(self.owner){Ok(Some(path))=>{connection.lms_path=path;self.dirty=true;},Ok(None)=>(),Err(e)=>self.validation=format!("File picker: {e:#}")}}});
+                                self.dirty |= ui.labelled_field("Server address on this PC",&mut connection.endpoint).changed();
+                                let label=ui.label("LM Studio command-line tool (lms.exe)");
+                                ui.horizontal(|ui| {self.dirty|=ui.path_field(&mut connection.lms_path).labelled_by(label.id).changed();if ui.button("Browse...").clicked(){match browse(self.owner){Ok(Some(path))=>{connection.lms_path=path;self.dirty=true;},Ok(None)=>(),Err(e)=>self.validation=format!("File picker: {e:#}")}}});
                                 self.dirty |= ui.styled_checkbox(&mut connection.stop_server_during_gaming,"Stop the captured server during gaming").changed();
                             } else {ui.label("No LM Studio entry is configured.");}
                         });
@@ -236,7 +250,7 @@ impl Dashboard {
                                     ui.label("GGUF completion models return with their context and remaining keep-alive time. Embedding and other local models stay unloaded. Conversations, KV cache and other load options are not restored.");
                                     ui.label("Closing Desktop prevents requests from reloading models. Requires verified Windows Ollama 0.40.3; other installations keep ordinary unloading. Shutdown may cancel requests. External restarts are left alone. No models are downloaded.");
                                 });
-                                ui.label("Loopback endpoint");self.dirty |= ui.text_edit_singleline(endpoint).changed();
+                                self.dirty |= ui.labelled_field("Server address on this PC",endpoint).changed();
                             } else {ui.label("No Ollama entry is configured.");}
                         });
                         if !editable {ui.colored_label(p.accent,"Finish pending Ollama recovery before turning it off or changing its endpoint.");}
@@ -252,8 +266,8 @@ impl Dashboard {
                         ui.add_enabled_ui(editable,|ui| {
                             if let Some(crate::config::Provider::Hermes { enabled,home,.. }) = self.edit_config.providers.iter_mut().find(|p|p.kind()==crate::provider::Kind::Hermes) {
                                 self.dirty |= ui.styled_checkbox(enabled,"Pause Hermes").changed();
-                                ui.label("Hermes data directory");
-                                self.dirty |= ui.add(TextEdit::singleline(home).desired_width(ui.available_width()).hint_text("Automatic")).changed();
+                                let label=ui.label("Hermes data directory");
+                                self.dirty |= ui.add(design::text_field(home).desired_width(720.0).hint_text("Automatic")).labelled_by(label.id).changed();
                             } else { ui.label("No Hermes entry is configured."); }
                         });
                         ui.collapsing("How restoration works", |ui| {
@@ -290,7 +304,7 @@ impl Dashboard {
                                 if ui.button("Add app...").clicked(){
                                     match browse(self.owner){
                                         Ok(Some(path))=>{
-                                            let name=crate::process_session::file_name(&path).trim_end_matches(".exe").trim_end_matches(".EXE").to_owned();
+                                            let name=super::game_rules::program_name(&path);
                                             apps.push(crate::config::ProcessApp{name,path,relaunch:true});
                                             self.dirty=true;
                                         },
@@ -307,8 +321,8 @@ impl Dashboard {
                     },
                     SettingsPage::Recovery=> {
                         ui.heading("Pause and recovery");
-                        numeric(ui,"Restore after games exit (seconds)",&mut self.edit_config.restore_delay_seconds,&mut self.dirty);
-                        numeric(ui,"Retry interval (seconds)",&mut self.edit_config.retry_seconds,&mut self.dirty);
+                        seconds(ui,"Resume AI after games close, in",&mut self.edit_config.restore_delay_seconds,0.0,&mut self.dirty);
+                        seconds(ui,"Try again after a failure, in",&mut self.edit_config.retry_seconds,5.0,&mut self.dirty);
                         ui.label("Original model settings are saved before unloading. Partial failures retain recovery until verification succeeds. Ignoring a game does not erase pending recovery checks.");
                         ui.colored_label(if s.pending {p.accent}else{p.muted},if s.pending {"Recovery is pending"}else{"No saved recovery is pending"});
                         self.save_bar(ui,s,p);
@@ -330,6 +344,16 @@ impl Dashboard {
             if !s.settings_error.is_empty(){ui.colored_label(p.error,&s.settings_error);}
         });
     }
+    /// Back to the games. Unsaved edits are never left behind unmentioned.
+    pub(super) fn leave_advanced(&mut self, s: &Shared) {
+        if s.commands.settings_pending {
+            // The save in progress decides whether anything is left unsaved.
+        } else if self.dirty {
+            self.modal = Some(Modal::Discard);
+        } else {
+            self.action(Action::AdvancedVisibility(false), "Close Advanced");
+        }
+    }
     pub(super) fn discard_draft(&mut self, s: &Shared) {
         self.edit_config = s.config.clone();
         self.edit_base = s.config.clone();
@@ -349,12 +373,11 @@ impl Dashboard {
                 )
                 .clicked()
             {
+                // The draft stays unsaved until the worker reports it saved, so
+                // a refused save keeps everything that was typed.
                 match self.seal_basalt_key() {
                     Ok(()) => self.save(self.edit_config.clone(), true),
                     Err(error) => self.validation = format!("{error:#}"),
-                }
-                if self.validation.is_empty() {
-                    self.dirty = false;
                 }
             }
             if ui
@@ -364,7 +387,14 @@ impl Dashboard {
                 self.discard_draft(s);
             }
             if self.dirty {
-                ui.colored_label(p.muted, "Unsaved changes");
+                ui.colored_label(
+                    p.muted,
+                    if s.commands.settings_pending {
+                        "Saving..."
+                    } else {
+                        "Unsaved changes"
+                    },
+                );
             }
         });
     }

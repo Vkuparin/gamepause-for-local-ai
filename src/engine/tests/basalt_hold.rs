@@ -89,6 +89,7 @@ fn draining_is_shown_with_counts_and_never_reads_as_paused() {
     });
     step(&mut engine, true, 1.);
     assert_eq!(engine.activity, Activity::WaitingForInference);
+    assert!(!engine.last_error.is_empty() && engine.failure().is_empty());
     assert!(
         engine.message.contains("draining (1 running, 0 queued)"),
         "{}",

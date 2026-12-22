@@ -1498,6 +1498,43 @@ fn check_and_verify_custom_engine_enforce_guards_revision_and_coalescing() {
     assert!(!observe_report.ok);
     assert!(observe_report.summary.contains("observe"));
 
+    // The request ends with this engine's own result, not with an earlier
+    // round-trip test's and not still "in progress".
+    engine.config.advanced_settings_visible = true;
+    let mut scanner = Scanner::new(engine.config.clone()).unwrap();
+    let earlier = crate::engine::VerifyReport {
+        steps: vec![],
+        ok: true,
+        summary: "Round-trip verify passed".into(),
+    };
+    for round_trip in [None, Some(earlier)] {
+        let id = {
+            let mut shared = state.lock().unwrap();
+            shared.verify_report = round_trip;
+            shared.commands.begin("Test requested.")
+        };
+        apply_action(
+            Action::Tracked {
+                id,
+                action: Box::new(Action::VerifyCustomEngine {
+                    id: "basalt-1".into(),
+                    revision: 4,
+                }),
+            },
+            &mut engine,
+            &dir,
+            &mut scanner,
+            &[],
+            0.,
+            &state,
+        )
+        .unwrap();
+        let shared = state.lock().unwrap();
+        let result = shared.commands.latest.as_ref().unwrap();
+        assert_eq!(result.outcome, Outcome::Failed);
+        assert!(result.message.contains("observe"), "{}", result.message);
+    }
+
     let _ = fs::remove_dir_all(&dir);
 }
 

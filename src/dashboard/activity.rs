@@ -44,15 +44,36 @@ impl ActivityLog {
 pub(super) struct Toast {
     pub(super) key: Option<(u64, Outcome, String)>,
     pub(super) since: Instant,
+    /// The failure the user closed; the same text is shown again only after a
+    /// new command.
+    dismissed: Option<(u64, String)>,
 }
 impl Toast {
     pub(super) fn new() -> Self {
         Self {
             key: None,
             since: Instant::now(),
+            dismissed: None,
         }
     }
+    fn failure(s: &Shared) -> (u64, String) {
+        let latest = s.commands.latest.as_ref();
+        (
+            latest.map_or(0, |result| result.id),
+            if s.settings_error.is_empty() {
+                latest.map_or_else(String::new, |result| result.message.clone())
+            } else {
+                s.settings_error.clone()
+            },
+        )
+    }
+    pub(super) fn dismiss(&mut self, s: &Shared) {
+        self.dismissed = Some(Self::failure(s));
+    }
     pub(super) fn message<'a>(&mut self, s: &'a Shared, now: Instant) -> Option<(&'a str, bool)> {
+        if self.dismissed.is_some() && self.dismissed == Some(Self::failure(s)) {
+            return None;
+        }
         if !s.settings_error.is_empty() {
             return Some((&s.settings_error, true));
         }
@@ -123,8 +144,9 @@ impl Dashboard {
             ui.label(summary.ai_text());
             if let Some(result) = &s.commands.latest {
                 ui.label(format!(
-                    "Command #{}: {:?}\n{}",
-                    result.id, result.outcome, result.message
+                    "Last command ({}): {}",
+                    result.outcome.label(),
+                    result.message
                 ));
             }
             if let Some(feedback) = &s.restore_feedback {

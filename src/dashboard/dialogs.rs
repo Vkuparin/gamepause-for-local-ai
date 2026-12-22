@@ -9,7 +9,7 @@ use super::{
 use crate::{
     app::{Action, Shared},
     commands::Outcome,
-    dashboard_theme::{self as design, CheckboxUi, Palette},
+    dashboard_theme::{self as design, CheckboxUi, FieldUi, Palette},
     discovery::canonical,
 };
 use eframe::egui::{self, *};
@@ -68,6 +68,10 @@ impl Dashboard {
         };
         let first = !self.modal_active;
         self.modal_active = true;
+        if first {
+            // A message from the page or an earlier dialog is not about this one.
+            self.validation.clear();
+        }
         let mut cancel = false;
         let mut accepted = false;
         let title = match &modal {
@@ -87,14 +91,14 @@ impl Dashboard {
             match &mut modal {
                 Modal::Add{name,path,auto}=> {
                     ui.label("Choose the game executable. Its name is filled from the filename.");
-                    ui.label("Game name");ui.text_edit_singleline(name);
-                    ui.label("Executable");ui.horizontal(|ui| {
-                        ui.add_sized([ui.available_width()-112.0,design::CONTROL],TextEdit::singleline(path));
+                    ui.labelled_field("Game name",name);
+                    let label=ui.label("Executable");ui.horizontal(|ui| {
+                        ui.path_field(path).labelled_by(label.id);
                         if ui.button("Browse...").clicked(){match browse(self.owner){Ok(Some(value))=>{*path=value;if name.trim().is_empty(){*name=std::path::Path::new(path).file_stem().unwrap_or_default().to_string_lossy().into_owned();}},Ok(None)=>(),Err(e)=>self.validation=format!("Could not choose executable: {e:#}")}}
                     });
-                    ui.label("Source: Custom registration");ui.styled_checkbox(auto,"Automatically pause AI for this game");
+                    ui.styled_checkbox(auto,"Automatically pause AI for this game");
                 },
-                Modal::Rename(row,name)=> {ui.label(&row.path);ui.label("Game name");ui.text_edit_singleline(name);},
+                Modal::Rename(row,name)=> {ui.label(&row.path);ui.labelled_field("Game name",name);},
                 Modal::Remove(row)=> {ui.label(&row.name);ui.add(Label::new(&row.path).wrap());ui.label("Removes only this custom registration. Pending recovery keeps its original game checks.");},
                 Modal::Resume(offer,checked)=> {
                     ui.colored_label(p.accent,"Resuming AI may consume GPU memory and affect game performance.");
@@ -171,7 +175,6 @@ impl Dashboard {
             return;
         }
         if accepted {
-            self.modal_active = false;
             match &modal {
                 Modal::Add { name, path, auto } => {
                     if name.trim().is_empty() {

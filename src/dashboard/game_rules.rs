@@ -6,6 +6,18 @@ use crate::{
     config::{Config, ExtraGame},
     discovery::canonical,
 };
+/// A program's name for people: its file name without the .exe ending.
+pub(super) fn program_name(path: &str) -> String {
+    let file = crate::process_session::file_name(path);
+    match file
+        .len()
+        .checked_sub(4)
+        .and_then(|at| file.split_at_checked(at))
+    {
+        Some((name, end)) if !name.is_empty() && end.eq_ignore_ascii_case(".exe") => name.into(),
+        _ => file.into(),
+    }
+}
 /// Locations of the running games whose rule is "ask".
 pub(super) fn asking_paths(s: &Shared) -> Vec<String> {
     let mut paths: Vec<String> = s
