@@ -28,6 +28,8 @@ pub(crate) enum Scripted {
 
 #[derive(Clone, Debug)]
 pub(crate) struct State {
+    /// `/openapi.json`; null answers 404.
+    pub api: Value,
     pub engine: Value,
     pub started: u64,
     pub paused: bool,
@@ -47,6 +49,21 @@ pub(crate) struct State {
     pub requests: Vec<String>,
     /// Bodies sent to `/pause` and `/wake`.
     pub bodies: Vec<String>,
+}
+/// The parts of the API description that tell 0.10.0 from 0.9.
+pub(crate) fn api_description(recent: bool) -> Value {
+    let mut chat = json!({"properties": {"stream": {}}});
+    if recent {
+        chat["properties"]["reasoning_budget_tokens"] = json!({"type": "integer"});
+    }
+    json!({
+        "info": {"version": "0"},
+        "paths": {"/pause": {"post": {}}},
+        "components": {"schemas": {
+            "ChatRequest": chat,
+            "PauseRequest": {"properties": {"unload": {"type": "boolean"}}},
+        }},
+    })
 }
 impl State {
     fn describe(&self) -> Value {
@@ -81,13 +98,19 @@ pub(crate) struct FakeBasalt {
     pub port: u16,
     pub state: Arc<Mutex<State>>,
     stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 impl FakeBasalt {
     pub fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        Self::start_on(0)
+    }
+    /// Take the place of an earlier server on its port.
+    pub fn start_on(port: u16) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let state = Arc::new(Mutex::new(State {
             engine: json!("0.10.0"),
+            api: Value::Null,
             started: 1_000,
             paused: false,
             loaded: true,
@@ -104,7 +127,7 @@ impl FakeBasalt {
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let (shared, stopping) = (state.clone(), stop.clone());
-        std::thread::spawn(move || {
+        let thread = Some(std::thread::spawn(move || {
             for stream in listener.incoming() {
                 if stopping.load(Ordering::Acquire) {
                     break;
@@ -113,8 +136,13 @@ impl FakeBasalt {
                     serve(stream, &shared);
                 }
             }
-        });
-        Self { port, state, stop }
+        }));
+        Self {
+            port,
+            state,
+            stop,
+            thread,
+        }
     }
     pub fn edit(&self, change: impl FnOnce(&mut State)) {
         change(&mut self.state.lock().unwrap());
@@ -147,6 +175,10 @@ impl Drop for FakeBasalt {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         let _ = TcpStream::connect(("127.0.0.1", self.port));
+        // The port is free only once the listener is gone.
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -188,6 +220,7 @@ fn serve(mut stream: TcpStream, shared: &Mutex<State>) {
                     .unwrap_or_else(|| (200, state.describe().to_string())),
             ),
             "GET /health" => Some((200, state.describe().to_string())),
+            "GET /openapi.json" if !state.api.is_null() => Some((200, state.api.to_string())),
             "POST /pause" | "POST /wake" if !has("content-type: application/json") => {
                 Some((415, "{}".into()))
             }

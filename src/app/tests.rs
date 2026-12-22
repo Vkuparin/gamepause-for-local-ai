@@ -1436,6 +1436,7 @@ fn check_and_verify_custom_engine_enforce_guards_revision_and_coalescing() {
             ready: None,
             startup_timeout_secs: 180,
             stop_timeout_secs: 15,
+            managed_start: Default::default(),
         }),
     });
     let state = Arc::new(Mutex::new(Shared {
@@ -1563,6 +1564,7 @@ fn status_payload_preserves_stable_contract_and_reports_pending_custom_recovery(
         ready: None,
         startup_timeout_secs: 180,
         stop_timeout_secs: 15,
+        managed_start: Default::default(),
     };
     config.providers.push(config::Provider::Custom {
         id: "basalt-1".into(),
@@ -1646,4 +1648,66 @@ fn status_payload_preserves_stable_contract_and_reports_pending_custom_recovery(
     assert!(!serialized.contains(&hex));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_installed_game_cannot_be_chosen_to_be_closed() {
+    let folder = std::env::temp_dir().join(format!("gamepause-close-game-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    let config = Config::default();
+    let mut engine = Engine::new(
+        config.clone(),
+        OptionalBackend::new(config.clone(), None),
+        folder.join("state.json"),
+    )
+    .unwrap();
+    let mut scanner = Scanner::new(config.clone()).unwrap();
+    let state = Arc::new(Mutex::new(Shared::default()));
+    let games = [Game {
+        identity: "fixture".into(),
+        name: "Fixture".into(),
+        launcher: "Steam".into(),
+        path: r"D:\Fixture Games\One".into(),
+    }];
+    for (path, saved) in [
+        (r"D:\Fixture Games\One\bin\play.exe", false),
+        (r"D:\Fixture Apps\app.exe", true),
+    ] {
+        let mut profile = crate::custom_engine::PresetTemplate::basalt_api().draft_profile();
+        profile.endpoint = Some(crate::custom_engine::Endpoint {
+            address: "127.0.0.1:59998".into(),
+            sealed_bearer: Some("00".into()),
+        });
+        profile.managed_start.programs = vec![crate::custom_engine::ProgramToClose {
+            path: path.into(),
+            by_name: false,
+            force: false,
+        }];
+        let mut updated = config.clone();
+        updated.providers.push(config::Provider::Custom {
+            id: "basalt-1".into(),
+            enabled: false,
+            profile: Box::new(profile),
+        });
+        let result = apply_action(
+            Action::Settings(Box::new(updated)),
+            &mut engine,
+            &folder,
+            &mut scanner,
+            &games,
+            0.,
+            &state,
+        )
+        .unwrap();
+        assert_eq!(result, saved, "{path}");
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .settings_error
+                .contains("installed game"),
+            !saved
+        );
+    }
+    fs::remove_dir_all(folder).unwrap();
 }

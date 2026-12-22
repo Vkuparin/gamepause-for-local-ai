@@ -285,6 +285,8 @@ fn provider_lines(shared: &Shared, fallback: &str) -> String {
                         let name = provider.display_name();
                         if shared.basalt_listening.contains(provider.id()) {
                             format!("{name}: ready to pause.")
+                        } else if let Some(server) = shared.servers.get(provider.id()) {
+                            format!("{name}: {}.", server.text())
                         } else {
                             format!("{name}: not running; nothing to pause.")
                         }

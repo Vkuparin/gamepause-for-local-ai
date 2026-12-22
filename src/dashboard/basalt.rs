@@ -1,9 +1,12 @@
 //! Advanced settings page for Basalt servers held through their own HTTP API.
 //! They are stored as custom-engine profiles with an API hold; this page is
-//! their only editor. The key stays in the password field until it is sealed
+//! their only editor. Starting such a server is an opt-in, see `managed`. The key stays in the password field until it is sealed
 //! on save; it never enters `edit_config`, an `Action` or a log unsealed.
 
-use super::{Dashboard, custom_engines, custom_engines::seal_bearer_for_profile};
+use super::{
+    Dashboard, custom_engines, custom_engines::seal_bearer_for_profile, managed::ManagedEditor,
+    managed::Section,
+};
 use crate::{
     app::Shared,
     config::{Config, Provider},
@@ -23,6 +26,7 @@ pub(super) struct BasaltEditor {
     synced: Option<String>,
     address: String,
     key: String,
+    managed: ManagedEditor,
 }
 impl BasaltEditor {
     /// Forget a typed key.
@@ -188,10 +192,30 @@ impl Dashboard {
                 p.muted,
                 "Encrypted for your Windows account. If the server has no key, enter any text.",
             );
+            let section = Section {
+                id: &id,
+                shared: s,
+                draft: &self.edit_config,
+                owner: self.owner,
+                palette: p,
+            };
+            changed |= CollapsingHeader::new("Start the server automatically")
+                .id_salt(("managed-start", &id))
+                .default_open(profile.managed_start.enabled)
+                .show(ui, |ui| {
+                    section.show(
+                        ui,
+                        &mut self.basalt_editor.managed,
+                        &mut profile.managed_start,
+                        &mut self.validation,
+                    )
+                })
+                .body_returned
+                .unwrap_or_default();
             ui.collapsing("How pausing works", |ui| {
-                ui.label("Requests already running may finish first, for up to 60 seconds. The process is never stopped or started, and a failed request never falls back to stopping it.");
+                ui.label("Requests already running may finish first, for up to 60 seconds. Pausing never stops the process, and a failed request never falls back to stopping it.");
                 ui.label("A server with one model loads it again when released. A server with several models loads each one on its next request. A pause set by something else is left alone.");
-                ui.label("If the server restarts during a game, GamePause pauses it again. A server started after the game is not paused.");
+                ui.label("If the server restarts during a game, GamePause pauses it again. A server you start after the game is not paused, unless GamePause also starts this server for you.");
             });
             ui.collapsing("More options", |ui| {
                 changed |= ui.labelled_field("Name", &mut profile.name).changed();

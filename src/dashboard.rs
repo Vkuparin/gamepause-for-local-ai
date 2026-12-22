@@ -13,6 +13,7 @@ mod custom_engines;
 mod dialogs;
 mod game_rules;
 mod games;
+mod managed;
 mod native;
 mod settings;
 mod view_data;
@@ -518,7 +519,13 @@ impl eframe::App for Dashboard {
             self.basalt_editor.clear_sensitive();
         }
         RUNNING_REQUESTED.store(
-            self.visible && self.page == Page::Running && !s.config.advanced_settings_visible,
+            self.visible
+                && if s.config.advanced_settings_visible {
+                    // The programs a server may close are picked from them.
+                    self.page != Page::Activity && self.settings_page == SettingsPage::Basalt
+                } else {
+                    self.page == Page::Running
+                },
             Ordering::Relaxed,
         );
         UI_VISIBLE.store(self.visible, Ordering::Relaxed);

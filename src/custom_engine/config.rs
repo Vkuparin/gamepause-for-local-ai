@@ -3,6 +3,7 @@
 //! relocated engine never invalidates a saved configuration. Existence and
 //! canonical identity are checked at capture time; secrets are sealed before
 //! persistence and never decrypted here.
+use super::managed::ManagedStart;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
@@ -26,7 +27,7 @@ pub struct Launcher {
     pub working_dir: Option<String>,
 }
 impl Launcher {
-    fn unset(&self) -> bool {
+    pub(super) fn unset(&self) -> bool {
         *self == Self::default()
     }
 }
@@ -45,8 +46,9 @@ pub enum StopMethod {
     /// TerminateProcess on the verified exact target; may interrupt work.
     Terminate,
     /// Basalt 0.10 or later holds and releases the GPU through its own HTTP
-    /// API. The server process keeps running: nothing is stopped, launched
-    /// or relaunched, and an API failure never turns into a process stop.
+    /// API. The hold never stops, launches or relaunches the server, and an
+    /// API failure never turns into a process stop. Starting it is a
+    /// separate opt-in, see `ManagedStart`.
     BasaltApi,
 }
 
@@ -153,6 +155,10 @@ pub struct CustomProfile {
     pub startup_timeout_secs: u32,
     #[serde(default = "default_stop_timeout_secs")]
     pub stop_timeout_secs: u32,
+    /// Opt-in: start this Basalt server and keep it running. Only an API
+    /// hold accepts it.
+    #[serde(default, skip_serializing_if = "ManagedStart::unset")]
+    pub managed_start: ManagedStart,
 }
 pub const DEFAULT_STARTUP_TIMEOUT_SECS: u32 = 180;
 pub const DEFAULT_STOP_TIMEOUT_SECS: u32 = 15;
@@ -206,7 +212,7 @@ const FORBIDDEN_TARGET_NAMES: &[&str] = &[
     "gamepausecli.exe",
 ];
 /// Launch and stop helpers get the same WSL and self-targeting refusals.
-const FORBIDDEN_HELPER_NAMES: &[&str] = &[
+pub(super) const FORBIDDEN_HELPER_NAMES: &[&str] = &[
     "wsl.exe",
     "wslhost.exe",
     "gamepause.exe",
@@ -243,6 +249,9 @@ impl CustomProfile {
         self.validate_timeouts()?;
         if self.holds_through_api() {
             return self.validate_api_hold();
+        }
+        if !self.managed_start.unset() {
+            bail!("Only a Basalt server held through its API can be started by GamePause");
         }
         validate_local_path(&self.target_exe, "Engine program", Some(&[".exe"]))?;
         if forbidden_name(&self.target_exe, FORBIDDEN_TARGET_NAMES) {
@@ -329,7 +338,7 @@ impl CustomProfile {
         {
             bail!("An API hold does not use an engine program, scripts or probes; remove them");
         }
-        Ok(())
+        self.managed_start.validate()
     }
 
     fn validate_timeouts(&self) -> Result<()> {
@@ -359,7 +368,7 @@ impl CustomProfile {
         Ok(())
     }
 }
-const LAUNCH_EXTENSIONS: &[&str] = &[".bat", ".cmd", ".ps1", ".exe"];
+pub(super) const LAUNCH_EXTENSIONS: &[&str] = &[".bat", ".cmd", ".ps1", ".exe"];
 
 fn validate_name(name: &str) -> Result<()> {
     if name.trim().is_empty() {
@@ -376,7 +385,11 @@ fn validate_name(name: &str) -> Result<()> {
 
 /// Structural path rules shared by targets, launchers, stop scripts and
 /// working directories. Existence is deliberately not checked.
-fn validate_local_path(value: &str, field: &str, extensions: Option<&[&str]>) -> Result<()> {
+pub(super) fn validate_local_path(
+    value: &str,
+    field: &str,
+    extensions: Option<&[&str]>,
+) -> Result<()> {
     if value.is_empty() {
         bail!("{field} is not set");
     }
@@ -420,13 +433,13 @@ fn validate_local_path(value: &str, field: &str, extensions: Option<&[&str]>) ->
     Ok(())
 }
 
-fn validate_launcher_path_chars(path: &str, field: &str) -> Result<()> {
+pub(super) fn validate_launcher_path_chars(path: &str, field: &str) -> Result<()> {
     let kind = super::launch::launcher_kind(path)?;
     super::launch::check_path(path, kind.is_script())
         .map_err(|err| anyhow::anyhow!("{field}: {err}"))
 }
 
-fn forbidden_name(path: &str, names: &[&str]) -> bool {
+pub(super) fn forbidden_name(path: &str, names: &[&str]) -> bool {
     let tail = path.rsplit(['\\', '/']).next().unwrap_or_default();
     names.iter().any(|name| name.eq_ignore_ascii_case(tail))
 }

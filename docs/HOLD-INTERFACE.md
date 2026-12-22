@@ -86,7 +86,7 @@ Every successful answer has `"ok": true` and a `status` object:
 | `paused` | Every managed engine is verified unloaded, stopped or not running. Wait for this before using the GPU |
 | `state` | `running`, `pausing`, `draining`, `paused`, `resuming`, `recovering`, `attention`, `testing`, `unavailable`, `starting` or `not_managing` |
 | `holds` | `game`, `games` with the names of the running games, `manual`, and `external` with each hold's `id`, `name`, `reason`, `pid` and `expires_in_seconds` |
-| `engines` | Enabled providers with `id`, `kind`, `name`, `endpoint` if they have one, `state`, [`paused_verified`](#one-engine) and [`activity`](#how-busy-an-engine-is) |
+| `engines` | Enabled providers with `id`, `kind`, `name`, `endpoint` if they have one, `state`, [`paused_verified`](#one-engine), [`activity`](#how-busy-an-engine-is) and, for a server that GamePause starts, [`server`](#a-server-that-gamepause-starts) |
 | `mode`, `interface_version`, `gamepause_version` | As named; the interface version is 1 |
 
 An accepted acquire means the request is recorded, not that the GPU is free. Poll `status` until `paused` is true. It can be false for a moment after any program acquires a hold, until GamePause has checked again. `paused` covers only the engines GamePause manages. If another controller already holds an engine, `paused` stays false because GamePause did not free it.
@@ -117,6 +117,19 @@ Limits to know about:
 
 - A request can arrive just after the reading. It is not cut off: Basalt finishes the requests it has accepted before it unloads.
 - While Basalt is paused it refuses new requests and does not count them, so GamePause cannot tell that somebody tried to use it. A long batch that should give way to other users has to release its hold between items.
+
+### A server that GamePause starts
+
+GamePause can [start a Basalt server](USAGE.md#starting-the-server) and keep it running. Such an engine has a `server` object. Other engines do not have the field.
+
+| Field | Meaning |
+|---|---|
+| `state` | `not_running`, `waiting`, `starting`, `backing_off` or `running` |
+| `reason` | Why it waits or why the last start failed, as text for people. Absent if there is nothing to say |
+| `retry_in_seconds` | Time until the next try. Only while `backing_off` |
+| `failed_starts` | Short runs in a row |
+
+A server that is still starting uses the GPU without being paused, so `paused` and `paused_verified` stay false during a start. If you acquire a hold then, GamePause stops the start and reports `paused` once its processes are gone. A hold also keeps the server from starting. `fast_restore` skips the delay before a start too.
 
 ### Restoring without the delay
 

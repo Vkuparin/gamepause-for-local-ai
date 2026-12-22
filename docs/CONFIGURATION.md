@@ -42,6 +42,17 @@ The `process` entry lists other AI apps to stop for gaming in `apps`. Each app h
 
 A `custom` entry holds one engine in `profile`; up to eight are allowed beside the four entries above. Set them up under **Advanced > Basalt** or **Advanced > Custom engines**, because the API key or bearer token must be encrypted for your Windows account. For Basalt 0.10 or later, `profile` has `name`, `preset` (`basalt`), `"stop": {"kind": "basalt_api"}`, `endpoint` with `address` and `sealed_bearer`, and `startup_timeout_secs`, which also limits how long a release may take (at least 120 seconds). Program, launcher and probe fields are refused in such a profile. While a hold is pending, its name, key and timeouts may change; its address may not.
 
+The same profile may have `managed_start`, which lets GamePause [start the server](USAGE.md#starting-the-server). It is absent until you use it, and then settings are the same as in 2.9. GamePause 2.9 and older refuse a settings file that has it, so clear every field in that section and turn it off, or remove `managed_start` by hand, before you go back to an older version.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Start this server and keep it running |
+| `launcher` | empty | `path` of the `.bat`, `.cmd`, `.ps1` or `.exe` file, and an optional `working_dir` |
+| `min_available_ram_mib` | none | Least available physical memory for a start |
+| `max_gpu_used_mib` | none | Most dedicated GPU memory in use for a start |
+| `close_programs` | `false` | Close the listed programs when only memory is missing. Needs `min_available_ram_mib` |
+| `programs` | empty | In closing order, each with `path`, `by_name` and `force`; the last two are `false` by default |
+
 Ollama's optional `prevent_reload` field defaults to `false`. It enables native Desktop shutdown/restart for verified Windows Ollama Desktop 0.40.3 installations. It closes the UI as well as the managed server; requests arriving during shutdown may be canceled. Unsupported or ambiguous installations retain ordinary model unloading. It restarts only a Desktop captured running before the pause. See [the lifecycle limits](USAGE.md#background-ai-applications).
 
 Unfinished recovery blocks disabling/removing its provider or changing its ID/endpoint, and blocks changing Ollama's `prevent_reload` choice. Complete that provider's recovery first. A completed provider can be edited while another remains pending. Legacy flat LM fields are accepted only through guarded migration; new version-3 files must use provider entries. See [migration and downgrade](USAGE.md#settings-migration).

@@ -61,6 +61,7 @@ fn valid_profile() -> CustomProfile {
         }),
         startup_timeout_secs: DEFAULT_STARTUP_TIMEOUT_SECS,
         stop_timeout_secs: DEFAULT_STOP_TIMEOUT_SECS,
+        managed_start: Default::default(),
     }
 }
 
@@ -1028,6 +1029,7 @@ fn profile_with(stop: StopMethod) -> CustomProfile {
         ready: None,
         startup_timeout_secs: DEFAULT_STARTUP_TIMEOUT_SECS,
         stop_timeout_secs: DEFAULT_STOP_TIMEOUT_SECS,
+        managed_start: Default::default(),
     }
 }
 

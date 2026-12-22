@@ -29,6 +29,9 @@ impl<B: Backend> Engine<B> {
         let mut steps = Vec::new();
         let mut phase = "guard";
         let result = (|| -> Result<()> {
+            if self.servers.in_flight(&self.config) {
+                bail!("A server is still starting; run the test when it is running");
+            }
             self.refresh_installed();
             let test_lm = self.config.lm_enabled() && !self.lm_missing && !self.lm_idle;
             let test_ollama = self.config.ollama_enabled();
@@ -358,6 +361,9 @@ impl<B: Backend> Engine<B> {
         let mut process_only = false;
         let mut api_hold = false;
         let result = (|| -> Result<()> {
+            if self.servers.in_flight(&self.config) {
+                bail!("A server is still starting; run the test when it is running");
+            }
             if self.config.mode != "active"
                 || self.disabled
                 || self.paused_by_hand()

@@ -4,7 +4,7 @@
 
 use serde::Serialize;
 
-use super::basalt_api::{Client, Status};
+use super::basalt_api::{Client, Fault, Status};
 use super::config::CustomProfile;
 
 /// How much a server is used, as it reported itself.
@@ -55,5 +55,19 @@ pub fn read_activity(profile: &CustomProfile) -> Option<ServerActivity> {
             (owners()? == [*pid]).then(|| ServerActivity::new(&status, now))
         }
         _ => None,
+    }
+}
+
+/// Whether the server on this address answers API requests at all, so that a
+/// hold can go through the API. `None` when that could not be found out.
+pub fn answers_api(profile: &CustomProfile) -> Option<bool> {
+    match Client::new(profile).ok()?.status() {
+        // A gateway or a server that is not ready yet, not the hold API.
+        Err(Fault::Http(502..=504)) => Some(false),
+        Ok(_) | Err(Fault::Refused(_) | Fault::NoRoute | Fault::Http(_) | Fault::Unexpected(_)) => {
+            Some(true)
+        }
+        Err(Fault::NotListening | Fault::Dropped | Fault::Timeout | Fault::Starting) => Some(false),
+        Err(Fault::Listener | Fault::Key) => None,
     }
 }

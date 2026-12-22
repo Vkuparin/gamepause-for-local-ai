@@ -207,6 +207,8 @@ fn timer_can_reenter_while_menu_context_is_alive() {
         hermes_installed: false,
         freed_bytes: 0,
         ask_prompt: vec![],
+        servers: Default::default(),
+        server_notices: Default::default(),
         suggestion: None,
         power: Default::default(),
         ..Default::default()
@@ -338,6 +340,8 @@ fn native_popup_survives_repeated_timer_reentry() {
         hermes_installed: false,
         freed_bytes: 0,
         ask_prompt: vec![],
+        servers: Default::default(),
+        server_notices: Default::default(),
         suggestion: None,
         power: Default::default(),
         ..Default::default()

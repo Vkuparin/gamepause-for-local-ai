@@ -1,7 +1,8 @@
 //! Checkpointed adapter that holds and releases a running Basalt server
-//! through its own HTTP API. The server process is never stopped, launched
-//! or relaunched, and this module cannot do so: its operating-system seam
-//! ([`HoldOs`]) only answers who listens and whether a process is gone.
+//! through its own HTTP API. This module cannot stop, launch or relaunch a
+//! process: its operating-system seam ([`HoldOs`]) only answers who listens
+//! and whether a process is gone. Starting a server is a separate opt-in in
+//! `crate::supervisor`.
 //!
 //! Rules this adapter holds to:
 //! * Capture only reads. A server that does not prove the required version,
@@ -374,13 +375,13 @@ impl<O: HoldOs, C: Clock> HoldAdapter<O, C> {
         ));
     }
     fn instance(&self, status: &Status, pid: u32) -> Result<Instance> {
-        let engine = match status.engine {
+        let engine = match self.client.version(status)? {
             Some(version) if version >= MINIMUM_VERSION => version,
             Some(version) => bail!(
                 "Basalt {version} is too old for API holds; version {MINIMUM_VERSION} or later is required"
             ),
             None => bail!(
-                "Basalt did not report its version; API holds require version {MINIMUM_VERSION} or later"
+                "Basalt did not report its version; API holds require version {MINIMUM_VERSION} or later. If it is new enough, load a model once"
             ),
         };
         Ok(Instance {
@@ -611,7 +612,10 @@ impl<O: HoldOs, C: Clock> HoldAdapter<O, C> {
         let mut lost = snapshot.clone();
         match snapshot.stage {
             HoldStage::Held => (),
-            HoldStage::Lost => {
+            // A server GamePause may start is expected to appear; any other
+            // that was absent at capture stays outside this session.
+            HoldStage::Absent if !self.profile.managed_start.enabled => return None,
+            HoldStage::Lost | HoldStage::Absent => {
                 // The server was down. Anything listening again needs a pause.
                 return (self.listener() != Err(Fault::NotListening)).then(|| {
                     lost.pause_complete = false;

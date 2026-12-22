@@ -374,6 +374,8 @@ pub fn main(console: bool) -> Result<()> {
         freed_bytes: 0,
         ask_prompt: vec![],
         suggestion: None,
+        servers: Default::default(),
+        server_notices: Default::default(),
         power: Default::default(),
     }));
     let (tx, rx) = mpsc::channel();
@@ -436,6 +438,8 @@ struct OptionalBackend {
 }
 /// How long a failed search for the LM Studio CLI stands before the disks are
 /// asked again. The watcher asks whether it is installed on every tick.
+/// Undelivered news about managed servers; older entries are dropped.
+const MAX_NOTICES: usize = 8;
 const LMS_SEARCH_INTERVAL: Duration = Duration::from_secs(30);
 impl OptionalBackend {
     fn new(config: Config, folder: Option<PathBuf>) -> Self {
@@ -743,6 +747,7 @@ fn run(
             }
         }
     });
+    engine.supervise(Default::default(), &folder);
     // Lets programs ask for a pause from the start; discovery may take a while.
     engine.publish_holds(vec![]);
     let mut scanner = Scanner::new(engine.config.clone())?;
@@ -932,6 +937,7 @@ fn run(
                     inventory_ready = true;
                     steam_roots = roots;
                     games = updated;
+                    engine.know_games(&games);
                     errors = updated_errors;
                     inventory_pending = false;
                     inventory_dirty = true;
@@ -1038,6 +1044,15 @@ fn run(
             } else {
                 hold_for_discovery(&mut engine, inventory_ready);
             }
+            engine.run_servers(!ask_prompt.is_empty(), &mut || {
+                let mut guard_input = detection_input.clone();
+                guard_input.guarded = true;
+                fresh_detection(&detection, guard_input)
+                    .ok()
+                    .and_then(|frame| frame.evidence)
+            });
+            let servers = engine.server_statuses();
+            let server_notices = engine.take_server_notices();
             if engine.awaiting_resume_detection() {
                 engine.gameplay.invalidate_offer();
             } else {
@@ -1125,6 +1140,11 @@ fn run(
                 shared.freed_bytes = engine.freed_bytes;
                 shared.ask_prompt = ask_prompt.clone();
                 shared.suggestion = suggestion.clone();
+                shared.servers = servers;
+                shared.server_notices.extend(server_notices);
+                // Nobody collects them without a tray icon.
+                let excess = shared.server_notices.len().saturating_sub(MAX_NOTICES);
+                shared.server_notices.drain(..excess);
                 shared.pending = engine.pending();
                 shared.active_mode = engine.config.mode == "active";
                 shared.config = engine.config.clone();

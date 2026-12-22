@@ -145,6 +145,10 @@ pub struct Shared {
     pub ask_prompt: Vec<String>,
     /// Executable path of a program that looks like an unregistered game.
     pub suggestion: Option<String>,
+    /// Status of the servers GamePause starts itself, by provider ID.
+    pub servers: std::collections::BTreeMap<String, crate::supervisor::ServerStatus>,
+    /// News about them that the tray has not shown yet.
+    pub server_notices: std::collections::VecDeque<crate::supervisor::Notice>,
     pub power: Arc<crate::power::Signal>,
 }
 

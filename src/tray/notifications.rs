@@ -62,7 +62,9 @@ pub(super) struct NativeNotifications {
 pub(super) fn notification_kind(kind: crate::notifications::Kind) -> StateKind {
     match kind {
         crate::notifications::Kind::Paused => StateKind::Paused,
-        crate::notifications::Kind::Restored | crate::notifications::Kind::Ask => StateKind::Idle,
+        crate::notifications::Kind::Restored
+        | crate::notifications::Kind::Ask
+        | crate::notifications::Kind::Server => StateKind::Idle,
         crate::notifications::Kind::Failure => StateKind::Attention,
     }
 }

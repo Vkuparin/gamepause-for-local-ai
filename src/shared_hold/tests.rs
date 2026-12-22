@@ -450,6 +450,7 @@ fn reporting(activity: Option<(Instant, Option<crate::custom_engine::ServerActiv
             paused_verified: false,
             reports_activity: true,
             activity,
+            server: None,
         }],
         ..managing()
     }

@@ -356,6 +356,7 @@ fn mixed_journal_with_two_custom_providers_round_trips_and_rejects_bad_custom_en
         ready: None,
         startup_timeout_secs: 180,
         stop_timeout_secs: 15,
+        managed_start: Default::default(),
     };
     let p1 = make_profile("Basalt", r"C:\AI\basalt\basalt.exe");
     let p2 = make_profile("Strata", r"C:\AI\strata\strata.exe");

@@ -7,10 +7,27 @@
 | LM Studio | 0.4.25 | Full restore uses LM Studio's internal protocol, so a newer version can need a GamePause update. |
 | Ollama | 0.35.1, 0.40.0, 0.40.3 | One local GGUF model per run. Desktop shutdown/restart tested with 0.40.3 only. Embedding, vision and multi-model sessions have automated coverage only. |
 | llama.cpp, KoboldCpp | none yet | Stop and restart was tested with stand-in programs. |
-| Basalt 0.10 or later | None tested live | Pause and release through Basalt's own API, tested only with a stand-in server that follows the 0.10.0 API. |
+| Basalt 0.10 or later | 0.10.0, partly | Start, pause and hold were tested live [without a loaded model](#2100-servers-gamepause-starts---2026-12-22). The rest has automated coverage with a stand-in server. |
 | Hermes managed runtime | llama.cpp b11370, CUDA | Native pause/start and Qwen3.8-27B-UD-Q4_K_M replay passed; live context and saved preferences matched. No broader Hermes release range claimed. |
 
 Using another version? **Advanced > Diagnostics** shows what GamePause can see, and a [report](https://github.com/Vkuparin/gamepause-for-local-ai/issues) with that output helps extend this table.
+
+## 2.10.0 servers GamePause starts - 2026-12-22
+
+**Live**, on Windows 11 with an RTX 5090 and an installed Basalt 0.10.0. A development build ran with a private data folder, its own pipe name and a second Basalt on a separate port. That Basalt had no model loaded, because the regular one used the GPU. `waitfor.exe` was the game.
+
+- **Start**: waiting with the measured and required memory, a start from a `.cmd` file, the first answer, and the process tree of `cmd`, `basalt` and two `python` processes.
+- **Hold during a start**: the script and its child were gone about a second after another program's hold, and `paused` turned true only then. The next start waited for the 30-second minimum.
+- **Failed starts**: a wrong Basalt setting made two starts fail; the waits were 60 and 120 seconds.
+- **GamePause restart**: a killed and restarted GamePause recognized the running server, twice, without a second copy.
+- **Pause through the API**: a hold and a game each paused the server, and the process stayed the same. `if_unheld`, `min_idle_seconds`, `renew` and `activity` answered as documented.
+- **GPU memory reading**: 22,050 MiB against 22,026 MiB from `nvidia-smi` at about the same time.
+
+This found that Basalt names no version before its first model load, so 2.8.0 to 2.9.0 refused to pause such a server. Fixed in 2.10.0.
+
+**Not completed live**: releasing the server after a pause. Basalt loads its model on release, and the second copy did not fit beside the regular one. GamePause kept its recovery data and retried, as intended.
+
+**Still to verify live**: starting a server that loads its model at once, memory freed from a loaded model, a full release, draining of a real generation, adopting a server that someone else started, closing real programs for memory (tested with a small window of the test program), log rotation with a real server, a GPU of another vendor, several managed servers, sleep, and the new settings on a physical display.
 
 ## 2.9.0 shared hold interface additions - 2026-12-22
 

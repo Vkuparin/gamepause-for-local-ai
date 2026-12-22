@@ -326,6 +326,64 @@ impl Config {
             })
             .collect()
     }
+    /// Servers GamePause starts itself: provider id and profile. A disabled
+    /// provider or an unset toggle leaves its server alone.
+    pub fn managed_servers(
+        &self,
+    ) -> impl Iterator<Item = (&str, &crate::custom_engine::CustomProfile)> {
+        self.providers
+            .iter()
+            .filter(|provider| provider.enabled())
+            .filter_map(|provider| Some((provider.id(), provider.api_hold()?)))
+            .filter(|(_, profile)| profile.managed_start.enabled)
+    }
+    /// Every program chosen to be closed for memory, on any server.
+    pub fn programs_to_close(&self) -> impl Iterator<Item = &crate::custom_engine::ProgramToClose> {
+        self.providers
+            .iter()
+            .filter_map(Provider::api_hold)
+            .flat_map(|profile| &profile.managed_start.programs)
+    }
+    /// Why this program may not be closed for memory: it is an AI engine, a
+    /// server's own script or a game named in the settings. `by_name` also
+    /// refuses a program that merely shares its file name with one of them.
+    /// Installed games are known only to the scanner and checked separately.
+    pub fn close_conflict(&self, path: &str, by_name: bool) -> Option<&'static str> {
+        use crate::{custom_engine::protected_program, discovery, process_session::file_name};
+        if let Some(reason) = protected_program(path) {
+            return Some(reason);
+        }
+        let same = |other: &str| {
+            !other.is_empty()
+                && (discovery::same_path(other, path)
+                    || by_name && file_name(other).eq_ignore_ascii_case(file_name(path)))
+        };
+        let engine = self.providers.iter().any(|provider| match provider {
+            Provider::LMStudio { connection, .. } => same(&connection.lms_path),
+            Provider::Ollama { .. } => false,
+            Provider::Process { apps, .. } => apps.iter().any(|app| same(&app.path)),
+            Provider::Hermes { home, .. } => {
+                let home = if home.is_empty() {
+                    crate::hermes::default_home()
+                } else {
+                    home.into()
+                };
+                discovery::inside(path, &home.to_string_lossy())
+            }
+            Provider::Custom { profile, .. } => {
+                same(&profile.target_exe)
+                    || same(&profile.launcher.path)
+                    || same(&profile.managed_start.launcher.path)
+            }
+        });
+        if engine {
+            return Some("it is a configured AI engine");
+        }
+        self.extra_games
+            .iter()
+            .any(|game| same(&game.path) || discovery::inside(path, &game.path))
+            .then_some("it is one of your games")
+    }
     pub fn hermes_enabled(&self) -> bool {
         self.providers
             .iter()
@@ -663,6 +721,11 @@ impl Config {
                 bail!(
                     "Hermes runtime is also chosen under Other AI apps or Custom engines; remove duplicate control"
                 );
+            }
+        }
+        for program in self.programs_to_close() {
+            if let Some(reason) = self.close_conflict(&program.path, program.by_name) {
+                bail!("{} cannot be closed for memory: {reason}", program.name());
             }
         }
         for game in &self.extra_games {

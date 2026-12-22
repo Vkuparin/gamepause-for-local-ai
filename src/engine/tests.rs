@@ -1,4 +1,5 @@
 mod basalt_hold;
+mod managed_servers;
 
 use super::*;
 use crate::lmstudio::Model;

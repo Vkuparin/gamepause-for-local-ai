@@ -7,6 +7,7 @@ use crate::{
     config::Config,
     dashboard_theme::{Icon, Look},
     discovery::canonical,
+    supervisor::ServerState,
 };
 use std::collections::HashSet;
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -319,6 +320,17 @@ pub(super) fn provider_status(s: &Shared) -> Vec<(String, &'static str, Tone)> {
             }
             (None | Some(State::Uncaptured), _) if api_hold => ("Not running", Tone::Neutral),
             (None | Some(State::Uncaptured), _) => ("Not checked", Tone::Neutral),
+        };
+        // A server GamePause starts itself has more to say than "Not running".
+        let (text, tone) = match s.servers.get(provider.id()).map(|server| server.state) {
+            Some(ServerState::Starting) if tone != Tone::Error => ("Starting", Tone::Busy),
+            Some(ServerState::Waiting) if text == "Not running" => {
+                ("Waiting to start", Tone::Neutral)
+            }
+            Some(ServerState::BackingOff) if text == "Not running" => {
+                ("Start failed, will try again", Tone::Error)
+            }
+            _ => (text, tone),
         };
         let row = (format!("{}:", provider.display_name()), text, tone);
         if api_hold {

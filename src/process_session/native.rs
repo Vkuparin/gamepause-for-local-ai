@@ -46,7 +46,7 @@ unsafe extern "system" {
     ) -> i32;
 }
 const MAX_COMMAND_BYTES: usize = 64 * 1024;
-struct Handle(HANDLE);
+pub(crate) struct Handle(pub(crate) HANDLE);
 impl Drop for Handle {
     fn drop(&mut self) {
         unsafe {
@@ -64,7 +64,7 @@ fn open(pid: u32, access: u32) -> Result<Handle> {
 /// Open for liveness or exact termination. A pid that no longer exists is
 /// proof of absence, not an error; access denial or any other failure
 /// proves nothing and stays an error.
-fn open_live(pid: u32, access: u32) -> Result<Option<Handle>> {
+pub(crate) fn open_live(pid: u32, access: u32) -> Result<Option<Handle>> {
     let handle = unsafe { OpenProcess(access, 0, pid) };
     if handle.is_null() {
         let error = unsafe { GetLastError() };
@@ -75,7 +75,7 @@ fn open_live(pid: u32, access: u32) -> Result<Option<Handle>> {
     }
     Ok(Some(Handle(handle)))
 }
-fn image(handle: &Handle) -> Result<String> {
+pub(crate) fn image(handle: &Handle) -> Result<String> {
     let mut buffer = vec![0u16; 32_768];
     let mut length = buffer.len() as u32;
     if unsafe { QueryFullProcessImageNameW(handle.0, 0, buffer.as_mut_ptr(), &mut length) } == 0 {
@@ -83,7 +83,7 @@ fn image(handle: &Handle) -> Result<String> {
     }
     Ok(String::from_utf16_lossy(&buffer[..length as usize]))
 }
-fn created_at(handle: &Handle) -> Result<u64> {
+pub(crate) fn created_at(handle: &Handle) -> Result<u64> {
     let mut created: FILETIME = unsafe { std::mem::zeroed() };
     let mut exit = created;
     let mut kernel = created;
@@ -93,7 +93,7 @@ fn created_at(handle: &Handle) -> Result<u64> {
     }
     Ok(((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64)
 }
-fn verify_identity(handle: &Handle, process: &Found) -> Result<()> {
+pub(crate) fn verify_identity(handle: &Handle, process: &Found) -> Result<()> {
     if created_at(handle)? != process.created_at
         || !crate::discovery::same_path(&image(handle)?, &process.path)
     {
@@ -101,7 +101,7 @@ fn verify_identity(handle: &Handle, process: &Found) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn enumeration_finished(error: u32) -> Result<()> {
+pub(crate) fn enumeration_finished(error: u32) -> Result<()> {
     if error != ERROR_NO_MORE_FILES {
         bail!("Process enumeration incomplete; residency is unknown");
     }
@@ -157,7 +157,7 @@ pub fn running(paths: &[String]) -> Result<Vec<Found>> {
 }
 /// Toolhelp may include a process that exited after the snapshot was taken.
 /// Only a confirmed exit may be skipped; access failures remain unknown.
-pub(super) fn inventory_identity(pid: u32) -> Result<Option<(String, u64)>> {
+pub(crate) fn inventory_identity(pid: u32) -> Result<Option<(String, u64)>> {
     let raw = unsafe {
         OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
@@ -465,7 +465,7 @@ pub fn scan_images(name: &str) -> Result<Vec<Found>> {
 /// Whether a child process is Windows's own console host (`System32\conhost.exe`),
 /// which Windows spawns as a direct child of any `CREATE_NEW_CONSOLE` server
 /// and which holds no GPU/VRAM resources.
-fn is_system_conhost(path: &str) -> bool {
+pub(crate) fn is_system_conhost(path: &str) -> bool {
     let mut buffer = [0u16; 260];
     let length = unsafe {
         windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(

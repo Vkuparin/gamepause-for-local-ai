@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.10.0 - 2026-12-22
+
+GamePause can now [start a Basalt server and keep it running](https://github.com/Vkuparin/gamepause-for-local-ai/blob/main/docs/USAGE.md#starting-the-server). This is off by default. Without it, GamePause works as before.
+
+- **Start and restart:** choose your start script under **Advanced > Basalt > Start the server automatically**. GamePause starts the server when no game runs and nothing keeps AI paused, and starts it again if it ends. After failed starts it waits longer each time, up to 10 minutes. A server that already runs is used as it is.
+- **Games come first:** if a game starts while the server is still loading, GamePause stops that start and tries again after the game. Once the server has answered, it is only paused through its API.
+- **Conditions:** you can require a minimum of available memory and set a maximum for GPU memory already in use. They are checked only before a start.
+- **Closing programs for memory:** you can list programs that GamePause may close, one at a time, when a start lacks only memory. Forcing a program to end is a separate choice for each one, because it can lose unsaved work.
+- **Status:** the dashboard and `--hold-status` show whether the server is running, starting, waiting and for what, or backing off after a failure. The hold interface version is still 1.
+
+**Fixes**
+
+- A Basalt server that had not loaded a model since it started could not be paused. GamePause reported that Basalt did not name its version.
+
+**Before you go back to an older version:** once you have used the new settings, GamePause 2.9 and older refuse the settings file. Clear and turn off that section first. If you never use it, nothing changes in the file.
+
+Starting, stopping a start, retrying and pausing were tested with a real Basalt 0.10.0 without a loaded model. Not tested with a real server: freeing the memory of a loaded model, releasing the server after a pause, and closing real programs for memory. See [what has been tested](https://github.com/Vkuparin/gamepause-for-local-ai/blob/main/docs/VALIDATION.md).
+
 ## 2.9.0 - 2026-12-22
 
 The [shared hold interface](https://github.com/Vkuparin/gamepause-for-local-ai/blob/main/docs/HOLD-INTERFACE.md) can do more for programs that share the GPU with local AI. Everything is optional, the interface version is still 1, and existing programs keep working unchanged.

@@ -311,6 +311,7 @@ struct Seen {
     freed: u64,
     ask_prompt: Vec<String>,
     suggestion: Option<String>,
+    server_notices: std::collections::VecDeque<crate::supervisor::Notice>,
     visual: bool,
     sound: bool,
 }
@@ -482,7 +483,7 @@ unsafe fn window_proc_inner(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> L
                     MENU_TIMER_TICKS.fetch_add(1, Ordering::Relaxed);
                 }
                 // One short lock copies only what this tick needs.
-                let seen = ui.shared.lock().ok().map(|s| Seen {
+                let seen = ui.shared.lock().ok().map(|mut s| Seen {
                     message: s.message.clone(),
                     activity: s.activity,
                     pending: s.pending,
@@ -491,6 +492,7 @@ unsafe fn window_proc_inner(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> L
                     freed: s.freed_bytes,
                     ask_prompt: s.ask_prompt.clone(),
                     suggestion: s.suggestion.clone(),
+                    server_notices: std::mem::take(&mut s.server_notices),
                     visual: s.config.notifications_enabled,
                     sound: s.config.sound_enabled,
                 });
@@ -552,12 +554,16 @@ unsafe fn window_proc_inner(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> L
                         )
                     });
                     // Release every state borrow before shell calls that can reenter.
-                    if let Some(delivery) = delivery
-                        && !crate::notifications::deliver(
+                    let news = snapshot.server_notices.iter().filter_map(|notice| {
+                        crate::notifications::server_news(notice, snapshot.visual, snapshot.sound)
+                    });
+                    for delivery in delivery.into_iter().chain(news) {
+                        if crate::notifications::deliver(
                             &delivery,
                             &mut NativeNotifications { hwnd },
-                        )
-                    {
+                        ) {
+                            continue;
+                        }
                         crate::app::log(
                             &ui.folder,
                             "Windows notification delivery failed; persistent dashboard/tray state is retained.",

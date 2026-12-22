@@ -15,10 +15,10 @@ GamePause is a small Windows tray app for people who run local AI on their gamin
 ## Works with
 
 - **LM Studio**, **Ollama** and **Hermes**. These are on from the start.
-- **Basalt** 0.10 or later. GamePause asks the running server to unload and hold new requests, then releases it after the game. The server process keeps running. Enter its address and API key under **Advanced > Basalt**.
+- **Basalt** 0.10 or later. GamePause asks the running server to unload and hold new requests, then releases it after the game. The server process keeps running. If you want, GamePause can also start the server for you and [keep it running](docs/USAGE.md#starting-the-server). Enter its address and API key under **Advanced > Basalt**.
 - **Other local servers**, such as llama.cpp or KoboldCpp. GamePause can stop the program and start it again afterward.
 
-Basalt support is new and has only been tested against a stand-in server so far. See [what has been tested](docs/VALIDATION.md#tested-versions) and [what each app gets back](docs/USAGE.md).
+Basalt support is new and has had only limited testing with a real server. See [what has been tested](docs/VALIDATION.md#tested-versions) and [what each app gets back](docs/USAGE.md).
 
 ## Other apps can use it too
 

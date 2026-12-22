@@ -15,6 +15,7 @@ mod config;
 pub(crate) mod fake_basalt;
 mod hold;
 mod launch;
+mod managed;
 mod native;
 mod presets;
 mod probe;
@@ -26,7 +27,7 @@ mod target;
 /// addresses live in the profile, not in a single shared route.
 pub const ROUTE: &str = "local-custom";
 
-pub use activity::{ServerActivity, read_activity};
+pub use activity::{ServerActivity, answers_api, read_activity};
 pub use check::{CheckReport, DiagnosticSummaryDto, check_profile};
 pub use config::{
     BusyProbe, CustomProfile, DEFAULT_STARTUP_TIMEOUT_SECS, DEFAULT_STOP_TIMEOUT_SECS, Endpoint,
@@ -37,11 +38,13 @@ pub use hold::{
     GapReason, HoldAdapter, HoldOs, HoldSnapshot, HoldStage, HoldWork, Instance, hold_binding,
     validate_entry,
 };
+pub(crate) use launch::command_line_path;
 pub use launch::{
     FileFingerprint, LaunchReceipt, LauncherEvidence, LauncherKind, LauncherPlan, build_command,
-    capture_evidence, check_path, check_working_dir, default_working_dir, launcher_kind,
-    verify_evidence,
+    build_quiet_command, capture_evidence, check_path, check_working_dir, default_working_dir,
+    launcher_kind, verify_evidence,
 };
+pub use managed::{ManagedStart, ProgramToClose, protected_program};
 pub use native::{WindowsEngineOs, resolve_plan};
 pub use presets::PresetTemplate;
 pub use probe::{

@@ -405,6 +405,7 @@ fn sample_custom_profile(
         ready: None,
         startup_timeout_secs: 180,
         stop_timeout_secs: 15,
+        managed_start: Default::default(),
     }
 }
 
@@ -486,4 +487,147 @@ fn custom_providers_round_trip_and_enforce_caps_and_uniqueness() {
         });
     }
     assert!(nine.validate().is_err());
+}
+
+fn managed_server(edit: impl FnOnce(&mut crate::custom_engine::ManagedStart)) -> Config {
+    let mut profile = crate::custom_engine::PresetTemplate::basalt_api().draft_profile();
+    profile.endpoint = Some(crate::custom_engine::Endpoint {
+        address: "127.0.0.1:8080".into(),
+        sealed_bearer: Some("00".into()),
+    });
+    edit(&mut profile.managed_start);
+    let mut config = Config::default();
+    config.providers.push(Provider::Custom {
+        id: "basalt-1".into(),
+        enabled: true,
+        profile: Box::new(profile),
+    });
+    config
+}
+fn to_close(path: &str) -> crate::custom_engine::ProgramToClose {
+    crate::custom_engine::ProgramToClose {
+        path: path.into(),
+        by_name: false,
+        force: false,
+    }
+}
+
+#[test]
+fn managed_start_is_absent_from_settings_until_it_is_used() {
+    let unused = managed_server(|_| {});
+    unused.validate().unwrap();
+    let text = serde_json::to_string(&unused).unwrap();
+    // The same file an older GamePause writes and reads.
+    assert!(!text.contains("managed_start"));
+    assert_eq!(unused.managed_servers().count(), 0);
+
+    let used = managed_server(|managed| {
+        managed.enabled = true;
+        managed.launcher.path = r"D:\Server\start.cmd".into();
+        managed.min_available_ram_mib = Some(8_192);
+        managed.max_gpu_used_mib = Some(0);
+        managed.close_programs = true;
+        managed.programs = vec![to_close(r"D:\Apps\app.exe")];
+    });
+    used.validate().unwrap();
+    let text = serde_json::to_string(&used).unwrap();
+    assert_eq!(Config::parse(&text).unwrap(), used);
+    assert_eq!(used.managed_servers().count(), 1);
+    // A field nobody knows is refused, not dropped: this is also how an
+    // older GamePause treats the whole block.
+    let odd = text.replace("max_gpu_used_mib", "max_gpu_used_gib");
+    assert!(Config::parse(&odd).is_err());
+}
+
+#[test]
+fn managed_start_settings_are_checked() {
+    let start = r"D:\Server\start.cmd";
+    let refused = |why: &str, config: Config| {
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+    };
+    refused("Choose the script", managed_server(|m| m.enabled = true));
+    for path in ["start.cmd", r"D:\Server\start.sh", r"D:\a%PATH%\x.cmd"] {
+        assert!(
+            managed_server(|m| m.launcher.path = path.into())
+                .validate()
+                .is_err(),
+            "{path}"
+        );
+    }
+    refused(
+        "WSL or GamePause",
+        managed_server(|m| m.launcher.path = r"D:\Apps\GamePause.exe".into()),
+    );
+    refused(
+        "Set a minimum available memory",
+        managed_server(|m| m.close_programs = true),
+    );
+    refused(
+        "above 0 MiB",
+        managed_server(|m| m.min_available_ram_mib = Some(0)),
+    );
+    refused(
+        "too large",
+        managed_server(|m| m.max_gpu_used_mib = Some(u32::MAX)),
+    );
+    let closing = |path: &str, by_name: bool| {
+        managed_server(|m| {
+            m.launcher.path = start.into();
+            let mut program = to_close(path);
+            program.by_name = by_name;
+            m.programs = vec![program];
+        })
+    };
+    closing(r"D:\Apps\app.exe", false).validate().unwrap();
+    refused("GamePause", closing(r"D:\Apps\gamepause.exe", false));
+    refused("AI engine", closing(r"D:\Apps\Ollama.exe", false));
+    refused("Windows", closing(r"C:\Windows\explorer.exe", false));
+    let mut twice = closing(r"D:\Apps\app.exe", false);
+    if let Some(Provider::Custom { profile, .. }) = twice.providers.last_mut() {
+        let again = to_close(r"d:\apps\APP.exe");
+        profile.managed_start.programs.push(again);
+    }
+    refused("listed twice", twice);
+
+    // A configured engine, by path and by the name of its file.
+    let with_engine = |mut config: Config| {
+        for provider in &mut config.providers {
+            if let Provider::Process { apps, .. } = provider {
+                apps.push(ProcessApp {
+                    name: "Engine".into(),
+                    path: r"D:\Engine\server.exe".into(),
+                    relaunch: true,
+                });
+            }
+        }
+        config
+    };
+    refused(
+        "AI engine",
+        with_engine(closing(r"D:\Engine\server.exe", false)),
+    );
+    refused(
+        "AI engine",
+        with_engine(closing(r"D:\Other\server.exe", true)),
+    );
+    with_engine(closing(r"D:\Other\server.exe", false))
+        .validate()
+        .unwrap();
+    // A game the user added.
+    let mut game = closing(r"D:\Games\play.exe", false);
+    game.extra_games.push(ExtraGame {
+        name: "Play".into(),
+        path: r"D:\Games\play.exe".into(),
+    });
+    refused("one of your games", game);
+}
+
+#[test]
+fn only_an_api_hold_can_be_managed() {
+    let mut profile = sample_custom_profile("Engine", r"C:\AI\engine.exe", None);
+    profile.validate().unwrap();
+    profile.managed_start.enabled = true;
+    profile.managed_start.launcher.path = r"C:\AI\start.cmd".into();
+    assert!(profile.validate().is_err());
 }

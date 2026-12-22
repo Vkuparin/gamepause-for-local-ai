@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     config::Provider,
-    custom_engine::fake_basalt::{FakeBasalt, Scripted},
+    custom_engine::fake_basalt::{FakeBasalt, Scripted, api_description},
     recovery::Payload,
     shared_hold::{Registry, View},
 };
@@ -540,4 +540,34 @@ fn a_server_is_asked_about_its_use_only_while_a_program_wants_to_know() {
     engine.config.mode = "observe".into();
     tick(&mut engine, false, 5.);
     assert!(status().is_null());
+}
+
+/// Seen live: Basalt 0.10 names no version before its first model load.
+#[test]
+fn a_server_that_never_loaded_a_model_is_held_by_what_its_api_describes() {
+    for (api, accepted) in [
+        (api_description(true), true),
+        // Version 0.9 describes the same pause.
+        (api_description(false), false),
+        (Value::Null, false),
+    ] {
+        let setup = Setup::new();
+        setup.server.edit(|state| {
+            state.engine = Value::Null;
+            state.loaded = false;
+            state.api = api;
+        });
+        let mut engine = setup.engine();
+        step(&mut engine, true, 1.);
+        assert_eq!(engine.pause_verified(), accepted, "{}", engine.message);
+        assert_eq!(setup.server.count("POST /pause"), usize::from(accepted));
+        if accepted {
+            step(&mut engine, false, 2.);
+            step(&mut engine, false, 3.);
+            assert!(!engine.pending(), "{}", engine.message);
+            assert_eq!(setup.server.count("POST /wake"), 1);
+        } else {
+            assert!(engine.message.contains("did not report"));
+        }
+    }
 }

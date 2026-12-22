@@ -118,7 +118,10 @@ fn check_api_hold<O: EngineOs>(
         .map_err(|_| Fault::NotListening)
         .and_then(
             |client| match os.listener_owners(client.port()).as_deref() {
-                Ok([_]) => client.status(),
+                Ok([_]) => client.status().and_then(|mut status| {
+                    status.engine = client.version(&status)?;
+                    Ok(status)
+                }),
                 Ok([]) => Err(Fault::NotListening),
                 _ => Err(Fault::Listener),
             },
@@ -160,7 +163,11 @@ fn check_api_hold<O: EngineOs>(
             match status.engine {
                 Some(version) if version >= MINIMUM_VERSION => {
                     report.ok = true;
-                    report.summary = format!("Basalt {version} answered and accepted the key.");
+                    report.summary = if status.version_pending {
+                        "Basalt answered and accepted the key. It names its version once a model has been loaded.".into()
+                    } else {
+                        format!("Basalt {version} answered and accepted the key.")
+                    };
                     if status.residency.paused {
                         report.summary.push_str(
                             " It is already paused by another controller, so GamePause would leave it alone.",

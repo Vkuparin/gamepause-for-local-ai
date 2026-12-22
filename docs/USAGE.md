@@ -109,13 +109,13 @@ A program such as an image or video renderer can ask GamePause to keep AI paused
 
 ## Basalt
 
-Under **Advanced > Basalt**, turn on **Pause Basalt**, enter the server's local address and its API key, and save. GamePause needs no program path or script, because it never stops or starts the process.
+Under **Advanced > Basalt**, turn on **Pause Basalt**, enter the server's local address and its API key, and save. Pausing needs no program path or script, because it never stops the process.
 
 - When a game starts, the server unloads its model and refuses new requests. Requests it already accepted may finish first. Until they do, GamePause shows **Draining** with the number of running and queued requests, and does not report AI as paused. After 60 seconds it stops waiting and asks you to choose **Pause AI** again.
 - After the game, GamePause releases the server. A server with one model loads it again before it answers, also if the model was not loaded when the game started. A server with several models loads each one with the next request for it.
 - If the server restarts or its hold is released during the game, GamePause records a protection gap and pauses it again. It never wakes a server process that it did not pause.
 - If something else had already paused the server, GamePause leaves it alone and says so.
-- A server that is not running when the game starts is not held if you start it during that game.
+- A server that is not running when the game starts is not held if you start it during that game, unless GamePause [starts this server](#starting-the-server) for you.
 - The key is encrypted for your Windows account. If your server has no API key, enter any text; such a server ignores it.
 - Use the address of Basalt itself, not of a proxy in front of it. The same address must answer both `/v1/status` and `/pause`, so a server that splits them with `--web-port` is not supported.
 - While GamePause waits for a reload, up to 120 seconds or the longer configured limit, other AI actions wait too.
@@ -123,6 +123,38 @@ Under **Advanced > Basalt**, turn on **Pause Basalt**, enter the server's local 
 While idle, the status card shows **Ready** when something listens on the server's address and **Not running** otherwise; GamePause does not contact the server for this. **Check configuration** sends one read-only request and reports the version and whether the key was accepted. **Test pause & restore...** runs a real pause and release of that server, and **Test round-trip** includes it. Several servers can be set up under **More options > Add another server**.
 
 If the server's key changes while AI is paused, enter the new key on the same page. GamePause needs it to release the server.
+
+### Starting the server
+
+GamePause can start a Basalt server and start it again when it ends. Open **Start the server automatically** on the Basalt page and turn on **Start this server and keep it running**. It is off by default, and works only while GamePause runs and you are signed in.
+
+Choose the script or program that runs the server: a `.bat`, `.cmd`, `.ps1` or `.exe` file. It gets no arguments, so put the server's arguments in your script. The script must run the server directly and end when the server ends. Do not use `start` or open another window, because GamePause then loses track of the server. No window is shown. The output goes to `managed-<id>.log` in the data folder. At 64 MiB it is moved to `managed-<id>.old.log`, which replaces the one before. GamePause checks the size only while it runs. It writes no keys or command lines there itself, but it cannot filter what your script or server prints.
+
+A start happens only when all of this is true:
+
+- Nothing listens on the server's address. A server that already runs is used as it is, whoever started it.
+- No game runs, you have not paused AI and no program holds it paused. After any of these, the restore delay passes first.
+- GamePause has checked for games at least once, and detection works.
+- Automatic pausing is on and observation mode is off.
+- The conditions below are met.
+
+If a game starts or AI is paused while the server is still loading, GamePause stops the processes it launched and tries again later. AI does not count as paused until they are gone. Once the server has answered, GamePause pauses it through its API only and never stops its process. A server you start by hand during a game is paused too.
+
+A server that ends is started again, at most once in 30 seconds. After a run shorter than 5 minutes the wait is 1, 2, 4, 8 and then 10 minutes. After three such runs in a row you get one notification, and GamePause keeps trying. Quitting GamePause or turning this off leaves the server running. GamePause recognizes its own server after a restart.
+
+**Conditions.** Both are blank by default and are checked just before a start. A running server is never stopped for them, and releasing a paused server does not check them.
+
+- **Memory available:** the least physical memory that must be free, in MiB.
+- **GPU memory in use:** the most that may be in use on the GPU with the most memory of its own, in MiB. Windows reports it for any vendor.
+
+While a condition is not met, the page shows the measured and the required value, and GamePause measures again about every 5 seconds. A value that cannot be read also means no start. With several servers, leave room for the others: a server that has just started may not have taken its memory yet.
+
+**Closing programs for memory.** With a minimum of available memory set, you can list programs that GamePause may close when a start is due and memory is all that is missing. It takes them from the top, one at a time, waits 5 seconds, measures, and stops as soon as there is enough. This never happens during a game or a pause, or while the server runs.
+
+- A program is asked to close, as if you had closed its window. Programs in the notification area often ignore this. **Force end if it does not exit within 10 s** ends such a program, which can lose unsaved work.
+- An entry matches the exact file. **Match by file name** also matches the same name in other folders, for programs that move with each update.
+- Only programs you run in this Windows session count. Programs run as administrator, Windows itself, GamePause, configured AI engines and games are never closed.
+- Each program gets one try until the server has started or you edit the list, also if it opens again by itself. GamePause does not open it again, and tells you what it closed.
 
 ## Custom engines
 

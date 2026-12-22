@@ -13,6 +13,8 @@ pub enum Kind {
     Failure,
     /// A game set to "ask" started; AI is still running.
     Ask,
+    /// News about a server GamePause starts itself.
+    Server,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Event {
@@ -32,6 +34,27 @@ pub fn deliver(delivery: &Delivery, sink: &mut impl Sink) -> bool {
     match delivery {
         Delivery::Toast { event, sound } => sink.toast(event, *sound),
         Delivery::Sound(event) => sink.sound(event),
+    }
+}
+/// News about a managed server is shown at once, once, under the same
+/// preferences as everything else.
+pub fn server_news(
+    notice: &crate::supervisor::Notice,
+    visual: bool,
+    sound: bool,
+) -> Option<Delivery> {
+    let event = Event {
+        kind: if notice.failure {
+            Kind::Failure
+        } else {
+            Kind::Server
+        },
+        text: notice.text.chars().take(512).collect(),
+    };
+    match (visual, sound) {
+        (true, sound) => Some(Delivery::Toast { event, sound }),
+        (false, true) => Some(Delivery::Sound(event)),
+        (false, false) => None,
     }
 }
 pub struct Input<'a> {
@@ -145,7 +168,7 @@ impl Queue {
                 .is_some_and(|(event, _)| match event.kind {
                     Kind::Paused => !pause_current,
                     Kind::Restored => !restore_current,
-                    Kind::Failure | Kind::Ask => true,
+                    Kind::Failure | Kind::Ask | Kind::Server => true,
                 })
             {
                 self.queued = None;

@@ -143,6 +143,8 @@ impl Residency {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Status {
     pub engine: Option<Version>,
+    /// The server names no version because no model has been loaded yet.
+    pub version_pending: bool,
     /// Epoch seconds; a new value means a new server process.
     pub started: u64,
     /// Start times of every served model. `started` describes the model the
@@ -217,6 +219,7 @@ impl Status {
                 .get("engine")
                 .and_then(Value::as_str)
                 .and_then(Version::parse),
+            version_pending: body.get("engine").is_some_and(Value::is_null),
             started,
             model_starts: body
                 .get("models")
@@ -290,6 +293,37 @@ impl Client {
     }
     pub fn status(&self) -> Answer<Status> {
         Status::parse(&self.read("/v1/status")?)
+    }
+    /// The version that holds, or what a server that cannot name its version
+    /// yet proves in its own API description. `None` means neither.
+    ///
+    /// Basalt takes the version from the engine, which does not exist before
+    /// the first model is loaded. Version 0.9 describes the same `/pause`, so
+    /// a request field that came with 0.10.0 has to be there too.
+    pub fn version(&self, status: &Status) -> Answer<Option<Version>> {
+        if status.engine.is_some() || !status.version_pending || status.residency.loaded {
+            return Ok(status.engine);
+        }
+        let api = match self.read("/openapi.json") {
+            Ok(api) => api,
+            Err(Fault::NoRoute | Fault::Unexpected(_)) => return Ok(None),
+            Err(fault) => return Err(fault),
+        };
+        let pauses = api.pointer("/paths/~1pause/post").is_some()
+            && api
+                .pointer("/components/schemas/PauseRequest/properties/unload")
+                .is_some();
+        let recent = api
+            .pointer("/components/schemas")
+            .and_then(Value::as_object)
+            .is_some_and(|schemas| {
+                schemas.values().any(|schema| {
+                    schema
+                        .pointer("/properties/reasoning_budget_tokens")
+                        .is_some()
+                })
+            });
+        Ok((pauses && recent).then_some(MINIMUM_VERSION))
     }
     pub fn health(&self) -> Answer<Residency> {
         Residency::parse(&self.read("/health")?)

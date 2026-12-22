@@ -69,6 +69,7 @@ The dashboard orders LM Studio, Ollama, Hermes, then Other AI apps, and measures
 | `process_session.rs` | Generic process provider: stop/relaunch adapter, per-user sealed start commands and Win32 process control |
 | `custom_engine.rs` | Custom inference engines: typed profile, pure structural validation, preset templates, exact-identity process boundary, script launcher replay, bounded read-only HTTP probes, checkpointed adapter, read-only configuration check and allowlist diagnostic summary |
 | `shared_hold.rs` | Interface for other programs: status, owner-bound holds, their persistence and the script client |
+| `supervisor.rs` | Starts opted-in Basalt servers, watches them and closes chosen programs for memory |
 | `ollama_expiry.rs` | Frozen-remaining and legacy absolute-deadline policies, persisted evidence validation and expiry outcomes |
 | `ollama_session.rs` | Typed coordinator adapter and bounded loopback HTTP; absent-service capture |
 | `engine.rs` | Session state machine, journal, grace period, retries and interruption |
@@ -89,10 +90,11 @@ The larger modules are a root file plus private children in a directory of the s
 | Root | Children |
 |---|---|
 | `app.rs` (entry point, `run` watcher loop, restore helpers, log facade) | `shared` (published state, actions, tracked requests), `actions` (control-thread action dispatch and its handlers), `detection` (scan input/frame, native scan, fresh guard), `logging` (daily/size rotation and retention) |
-| `dashboard.rs` (`Dashboard` state, frame loop, page layout) | `bridge` (UI thread and mailbox), `view_data` and `game_rules` (pure), `chrome`, `games`, `settings`, `basalt` (the only editor for API holds), `custom_engines`, `dialogs`, `activity` (one part of the window each), `native` (Win32 window helpers) |
-| `engine.rs` (state machine and policy) | `provider_work` (pause/restore unit loops, continuation), `verification` (round-trip test) |
+| `dashboard.rs` (`Dashboard` state, frame loop, page layout) | `bridge` (UI thread and mailbox), `view_data` and `game_rules` (pure), `chrome`, `games`, `settings`, `basalt` (the only editor for API holds) and its part `managed` (starting the server), `custom_engines`, `dialogs`, `activity` (one part of the window each), `native` (Win32 window helpers) |
+| `engine.rs` (state machine and policy) | `provider_work` (pause/restore unit loops, continuation), `verification` (round-trip test), `servers` (when a managed server may start) |
 | `lmstudio.rs` (`Backend` contract, `LMStudio` client) | `command`, `websocket`, `snapshot`, `identity`, `loadout`, `diagnostics` |
 | `discovery.rs` (`Game`, `Discovery` refresh and retained inventories) | `launchers`, `metadata`, `registry`, `paths` |
+| `supervisor.rs` (`Supervisor`, `Host` seam, start and hold decisions) | `record` (launch identities on disk), `programs` (start conditions and closing programs), `memory` (RAM through Win32, GPU memory through DXGI and performance counters), `native` (`WindowsHost`: launch, process tree, window messages, log rotation), `fake` (test host) |
 | `shared_hold.rs` (requests, registry, persistence, client) | `pipe` (Win32 named pipe transport) |
 | `process_session.rs` (snapshot and adapter) | `native` (Win32 process control), `sealing` (DPAPI) |
 | `custom_engine.rs` (profile facade and re-exports) | `config` (profile types and validators), `presets` (pure templates), `basalt_api` (typed client for Basalt's hold API), `hold` (checkpointed adapter for API holds), `launch` (launcher replay: plan construction, exact command shapes, path validation, read-only evidence with CNG SHA-256), `target` (process boundary: observation, capture, stop dispatch, confirmation), `native` (Windows implementation of the injectable OS seam and the launcher resolver), `probe` (bounded read-only HTTP busy/readiness probes), `session` (checkpointed coordinator adapter and crash reconciliation), `check` (read-only profile check and allowlisted clipboard DTO) |
@@ -216,7 +218,7 @@ Multi-process engine trees (verified on Windows Basalt v0.7.0, where a root `bas
 
 ### Basalt API holds
 
-`StopMethod::BasaltApi` selects a second adapter for `Kind::Custom`: `custom_engine::hold` with the payload `Payload::Basalt(HoldSnapshot)` and the binding `hold_binding(id)` (`SupportedFields`). `custom_engine::basalt_api` is its HTTP client. `CustomRuntime` keeps these adapters in their own map. The adapter's only operating-system seam, `HoldOs`, answers who listens on a port and whether a process is gone, so no code path leads from it to a process stop or launch. Keep it that way.
+`StopMethod::BasaltApi` selects a second adapter for `Kind::Custom`: `custom_engine::hold` with the payload `Payload::Basalt(HoldSnapshot)` and the binding `hold_binding(id)` (`SupportedFields`). `custom_engine::basalt_api` is its HTTP client. `CustomRuntime` keeps these adapters in their own map. The adapter's only operating-system seam, `HoldOs`, answers who listens on a port and whether a process is gone, so no code path leads from it to a process stop or launch. Keep it that way; `supervisor` is the only module that starts such a server.
 
 - `plan` reads the server and checkpoints `PauseIntent` or `WakeIntent` with the targeted identity. `execute` sends the request and verifies it through `/health` and `/v1/status`. HTTP 200 alone is never evidence.
 - Identity is `started`. On a server with several models the top-level value follows the model being shown, so the captured value may also match any `models[].created`.
@@ -226,6 +228,23 @@ Multi-process engine trees (verified on Windows Basalt v0.7.0, where a root `bas
 - `Shared.basalt_listening` holds the provider IDs whose port had a listener at the last scan (`Config::api_hold_ports`). It drives **Ready** and **Not running** without contacting the server.
 - `verify_round_trip` runs `verify_hold` for every enabled server, after the main providers.
 - Tests use `custom_engine::fake_basalt`. Never point a test at a real server.
+
+A server names no version before its first model load. `Client::version` then reads `/openapi.json`: `/pause` with `unload` must be there, and so must `reasoning_budget_tokens`, which came with 0.10.0, because 0.9 describes the same `/pause`.
+
+### Servers GamePause starts
+
+`supervisor` starts API-hold servers with `managed_start.enabled`. `app::run` creates it, and the control thread calls `Engine::run_servers` once per tick after the engine's step. With no such server it does nothing: no file, no process list, no counter.
+
+- `engine::servers` turns the engine's state into a `Gate`. A start needs a successful scan since GamePause started, no hold of any kind, no game (also one the user chose to play with AI on), no recovery that this server still owes, and the restore delay since the last of these. The game scan and the hold registry are read once more right before a launch.
+- `Host` is the only way to the operating system. `fake::FakeHost` replaces it in tests, and `native::tests` uses only `ping`, scripts in a temporary folder and a hidden window of the test program.
+- The launcher is created suspended with its output handles and `CREATE_NO_WINDOW`. Its process ID and creation time go to `managed-servers.json` before it runs, so a crash leaves either no process or a recorded one. A launcher found suspended is resumed.
+- The tree is followed by parent ID and creation time from the process list, with handles held open so that IDs are not reused. A grandchild whose parent starts and ends between two looks is not seen. There is no Job Object, because the server must outlive GamePause.
+- `Supervisor::halt` runs in the engine's hold branch before the pause. It stops only a launch whose `answered` flag is not set and which does not answer at that moment; an unclear answer stops nothing. While anything is left, `Engine::pause_verified` is false and the message names the server.
+- `hold::watch` treats a server that appears during a hold like a restarted one, only for managed servers.
+- An unreadable `managed-servers.json` blocks every start and is left as it is.
+- `managed_start` is skipped when it has its default value, so settings stay readable for 2.9 until it is used. Profiles refuse unknown fields, which makes an older build stop instead of dropping it. The settings version is unchanged.
+- `server` in the shared hold status is `ServerStatus`; `interface_version` stays 1.
+- `cargo test --lib gpu_memory_in_use -- --ignored --nocapture` prints the GPU reading for comparison with the vendor's tool.
 
 ### Shared hold interface
 

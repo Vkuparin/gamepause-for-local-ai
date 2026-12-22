@@ -118,6 +118,9 @@ pub struct EngineView {
     /// The last look at that, with its time; `None` inside when it failed.
     #[serde(skip)]
     pub activity: Option<(Instant, Option<crate::custom_engine::ServerActivity>)>,
+    /// Present only for a server GamePause starts itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<crate::supervisor::ServerStatus>,
 }
 impl EngineView {
     /// A look recent enough to count.

@@ -173,7 +173,7 @@ pub struct LauncherPlan {
 /// The path is already fully resolved, so stripping the prefix re-introduces
 /// no path-resolution risk. `CreateProcessW` itself still receives the
 /// canonical application path, which it understands.
-fn command_line_path(path: &Path) -> String {
+pub(crate) fn command_line_path(path: &Path) -> String {
     let text = path.to_string_lossy();
     match text.strip_prefix(r"\\?\") {
         Some(rest) => rest.to_string(),
@@ -225,6 +225,19 @@ pub fn build_command(plan: &LauncherPlan) -> Result<(PathBuf, String)> {
             ))
         }
     }
+}
+
+/// The same command with batch echo off, for a launch whose output is kept:
+/// echoed lines can contain the secrets of the script's own command lines.
+pub fn build_quiet_command(plan: &LauncherPlan) -> Result<(PathBuf, String)> {
+    let (application, line) = build_command(plan)?;
+    let line = match plan.kind {
+        LauncherKind::Batch | LauncherKind::CommandScript => {
+            line.replacen("\" /D ", "\" /Q /D ", 1)
+        }
+        LauncherKind::Executable | LauncherKind::PowerShellScript => line,
+    };
+    Ok((application, line))
 }
 
 /// Sanitized proof that a launcher process was created: identity only,

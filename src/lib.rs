@@ -31,6 +31,7 @@ pub mod provider_runtime;
 pub mod recovery;
 pub mod restore_dialog;
 pub mod shared_hold;
+pub mod supervisor;
 mod theme;
 pub mod tray;
 pub mod ui_commands;

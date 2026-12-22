@@ -62,18 +62,24 @@ pub(super) fn apply_action_detected(
         Action::PauseForGame { .. } => (),
         Action::RemoveCustom { path, name } => {
             let updated = remove_custom(&engine.config, &path, &name)?;
-            return Ok(save_settings(updated, engine, folder, scanner, state));
+            return Ok(save_settings(
+                updated, engine, folder, scanner, games, state,
+            ));
         }
         Action::AdvancedSettings(updated) => {
             if !engine.config.advanced_settings_visible {
                 bail!("Advanced settings is hidden; stale settings command refused");
             }
-            return Ok(save_settings(*updated, engine, folder, scanner, state));
+            return Ok(save_settings(
+                *updated, engine, folder, scanner, games, state,
+            ));
         }
         Action::AdvancedVisibility(visible) => {
             let mut updated = engine.config.clone();
             updated.advanced_settings_visible = visible;
-            return Ok(save_settings(updated, engine, folder, scanner, state));
+            return Ok(save_settings(
+                updated, engine, folder, scanner, games, state,
+            ));
         }
         Action::Appearance(appearance) => {
             if !engine.config.advanced_settings_visible {
@@ -98,15 +104,21 @@ pub(super) fn apply_action_detected(
             let mut updated = engine.config.clone();
             updated.notifications_enabled = visual;
             updated.sound_enabled = sound;
-            return Ok(save_settings(updated, engine, folder, scanner, state));
+            return Ok(save_settings(
+                updated, engine, folder, scanner, games, state,
+            ));
         }
         Action::Settings(updated) => {
-            return Ok(save_settings(*updated, engine, folder, scanner, state));
+            return Ok(save_settings(
+                *updated, engine, folder, scanner, games, state,
+            ));
         }
         Action::Disable => {
             let mut updated = engine.config.clone();
             updated.automation_enabled = !updated.automation_enabled;
-            return Ok(save_settings(updated, engine, folder, scanner, state));
+            return Ok(save_settings(
+                updated, engine, folder, scanner, games, state,
+            ));
         }
         Action::Pause => {
             engine.remember_games(engine.gameplay.remembered_games())?;
@@ -179,11 +191,24 @@ fn save_settings(
     engine: &mut Engine<OptionalBackend>,
     folder: &std::path::Path,
     scanner: &mut Scanner,
+    games: &[Game],
     state: &SharedState,
 ) -> bool {
     engine.gameplay.invalidate_offer();
     let result = (|| -> Result<()> {
         updated.validate()?;
+        if updated.providers != engine.config.providers
+            && let Some(program) = updated.programs_to_close().find(|program| {
+                games
+                    .iter()
+                    .any(|game| crate::discovery::inside(&program.path, &game.path))
+            })
+        {
+            bail!(
+                "{} cannot be closed for memory: it is an installed game",
+                program.name()
+            );
+        }
         if engine.pending() {
             engine.validate_recovery_edit(&updated)?;
         }

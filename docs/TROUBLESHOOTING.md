@@ -13,6 +13,16 @@ Open **Advanced > Basalt** and choose **Check configuration**.
 - A missing hold API or a version message means the server is older than 0.10, or the address belongs to a proxy. Use Basalt's own address.
 - **Held by another controller** means something else paused the server before GamePause did. Release it there; GamePause will not.
 
+- **Basalt did not report its version** means that the server has not loaded a model yet and its API description does not match 0.10. If the server is new enough, send it one request.
+- After a pause, Basalt may load its model as part of the release. If something else has taken the GPU memory by then, the release fails, and GamePause tries again.
+
+If GamePause [starts the server](USAGE.md#starting-the-server) and it does not come up, the Basalt page shows what it waits for.
+
+- **Start failed** means the script or server ended within 5 minutes. Look at the end of `managed-<id>.log` in the data folder, and run the script by hand to compare.
+- If the server runs but the page says **Starting**, the address differs from the one the server uses, or it is still loading.
+- If the script ends at once while the server keeps running, it uses `start` or opens another window. Run the server directly in the script.
+- If `managed-servers.json` cannot be read, GamePause starts nothing, because it may already have started the server. Check that the server is not running, quit GamePause, delete that file and start GamePause again.
+
 ## Hermes local models
 
 Enable **Advanced > Hermes** and keep Hermes open. If discovery fails, set its data directory explicitly and repeat diagnostics. GamePause verifies the control token, process birth identity, local endpoint owner and managed engine; a custom OpenAI endpoint alone is insufficient. Named profiles, remote backends and ambiguous owners are refused.

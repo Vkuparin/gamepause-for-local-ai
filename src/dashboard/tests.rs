@@ -747,7 +747,7 @@ fn compact_provider_settings_fit_the_reported_window_without_expanding_details()
 #[test]
 #[ignore = "opens an isolated renderer window for visual review"]
 fn ui_design_review_snapshots() {
-    const STAGES: usize = 24;
+    const STAGES: usize = 25;
     struct Review {
         d: Dashboard,
         stage: usize,
@@ -755,6 +755,17 @@ fn ui_design_review_snapshots() {
         start: Instant,
     }
     impl eframe::App for Review {
+        /// Scroll the last page down to the part under review.
+        fn raw_input_hook(&mut self, _: &Context, input: &mut RawInput) {
+            if self.stage == 24 && self.frames < 3 {
+                input.events.push(Event::PointerMoved(pos2(500.0, 600.0)));
+                input.events.push(Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta: vec2(0.0, -330.0),
+                    modifiers: Modifiers::NONE,
+                });
+            }
+        }
         fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
             // Exercise caption tinting on the isolated review window too.
             if let Some(owner) = native_window(frame) {
@@ -915,6 +926,20 @@ fn ui_design_review_snapshots() {
                     self.d.custom_editor.selected_id = Some("custom-1".into());
                     self.d.edit_config = s.config.clone();
                 }
+                24 => {
+                    s.config.advanced_settings_visible = true;
+                    s.active_games.clear();
+                    s.activity = Activity::Watching;
+                    s.pending = false;
+                    self.d.settings_page = SettingsPage::Basalt;
+                    manage(&mut s);
+                    self.d.dirty = false;
+                    if self.frames == 0 {
+                        // An earlier page drew this server with starting off.
+                        ctx.data_mut(|data| data.clear());
+                    }
+                    self.d.edit_config = s.config.clone();
+                }
                 17 => {
                     s.activity = Activity::Capturing;
                     s.pending = false;
@@ -924,7 +949,7 @@ fn ui_design_review_snapshots() {
             }
             self.d.draw(ctx, &s);
             self.frames += 1;
-            if self.frames == 6 {
+            if self.frames == if self.stage == 24 { 30 } else { 6 } {
                 ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
             }
             ctx.request_repaint_after(Duration::from_millis(40));
@@ -970,7 +995,7 @@ fn ui_design_review_snapshots() {
         }),
     )
     .unwrap();
-    assert!(std::path::Path::new("scratch/ui-review/23.png").exists());
+    assert!(std::path::Path::new("scratch/ui-review/24.png").exists());
 }
 
 #[test]
@@ -1026,6 +1051,7 @@ fn sample_custom_provider(
             ready: None,
             startup_timeout_secs: 180,
             stop_timeout_secs: 15,
+            managed_start: Default::default(),
         }),
     }
 }
@@ -1446,4 +1472,112 @@ fn custom_engines_settings_page_renders_without_panicking() {
             });
         },
     );
+}
+
+/// One Basalt server GamePause starts itself, waiting for memory.
+fn manage(s: &mut Shared) {
+    let mut provider = sample_api_hold("basalt-1");
+    if let crate::config::Provider::Custom { profile, .. } = &mut provider {
+        let program = |path: &str, force| crate::custom_engine::ProgramToClose {
+            path: path.into(),
+            by_name: false,
+            force,
+        };
+        let managed = &mut profile.managed_start;
+        managed.enabled = true;
+        managed.launcher.path = r"D:\Fixture\start-server.cmd".into();
+        managed.min_available_ram_mib = Some(24_000);
+        managed.max_gpu_used_mib = Some(2_000);
+        managed.close_programs = true;
+        managed.programs = vec![
+            program(r"D:\Fixture\Renderer\renderer.exe", false),
+            program(r"D:\Fixture\Editor\editor.exe", true),
+        ];
+    }
+    s.config.providers.push(provider);
+    s.servers.insert(
+        "basalt-1".into(),
+        crate::supervisor::ServerStatus {
+            state: crate::supervisor::ServerState::Waiting,
+            reason: Some("18210 MiB of memory is available, 24000 MiB is needed".into()),
+            retry_in_seconds: None,
+            failed_starts: 0,
+        },
+    );
+}
+
+#[test]
+fn a_managed_server_shows_its_state_and_settings() {
+    use crate::supervisor::ServerState;
+    let mut s = fixture();
+    s.config.advanced_settings_visible = true;
+    s.active_games.clear();
+    s.activity = Activity::Watching;
+    s.provider_statuses.clear();
+    s.discovery_ready = true;
+    s.detection_ok = true;
+    manage(&mut s);
+    let mut words = |state| {
+        s.servers.get_mut("basalt-1").unwrap().state = state;
+        provider_status(&s)
+            .into_iter()
+            .find(|row| row.0 == "Basalt:")
+            .unwrap()
+            .1
+    };
+    assert_eq!(words(ServerState::Starting), "Starting");
+    assert_eq!(
+        words(ServerState::BackingOff),
+        "Start failed, will try again"
+    );
+    assert_eq!(words(ServerState::NotRunning), "Not running");
+    assert_eq!(words(ServerState::Waiting), "Waiting to start");
+    let before = bridge::fingerprint(&s);
+    s.servers.get_mut("basalt-1").unwrap().reason = Some("a game is running".into());
+    assert_ne!(before, bridge::fingerprint(&s));
+
+    let mut d = dashboard(s.clone());
+    d.settings_page = SettingsPage::Basalt;
+    let ctx = context();
+    let text = |d: &mut Dashboard, s: &Shared| {
+        let mut output = None;
+        for _ in 0..3 {
+            output = Some(ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1110.0, 3000.0))),
+                    ..Default::default()
+                },
+                |ctx| d.draw(ctx, s),
+            ));
+        }
+        fn collect(shape: &Shape, text: &mut String) {
+            match shape {
+                Shape::Text(shape) => {
+                    text.push_str(shape.galley.text());
+                    text.push('\n');
+                }
+                Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, text)),
+                _ => (),
+            }
+        }
+        let mut text = String::new();
+        for shape in &output.unwrap().shapes {
+            collect(&shape.shape, &mut text);
+        }
+        text
+    };
+    let shown = text(&mut d, &s);
+    for expected in [
+        "Start this server and keep it running",
+        "Waiting to start: a game is running",
+        "24000",
+        "2000",
+        "renderer.exe",
+        "editor.exe",
+        "Forcing a program to end can lose unsaved work",
+        "Programs in the notification area often",
+    ] {
+        assert!(shown.contains(expected), "{expected} is missing:\n{shown}");
+    }
+    assert!(!d.dirty, "drawing must not edit");
 }

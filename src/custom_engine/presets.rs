@@ -103,6 +103,7 @@ impl PresetTemplate {
             ready,
             startup_timeout_secs: DEFAULT_STARTUP_TIMEOUT_SECS,
             stop_timeout_secs: DEFAULT_STOP_TIMEOUT_SECS,
+            managed_start: Default::default(),
         }
     }
 }

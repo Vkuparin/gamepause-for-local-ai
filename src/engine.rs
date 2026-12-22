@@ -1,9 +1,11 @@
 //! The session state machine: when to pause and restore, given game evidence,
 //! grace, manual holds, gameplay approval and power changes. `Engine` owns that
 //! state and the recovery journal view; `provider_work` drives the coordinator
-//! units and `verification` runs the round-trip test.
+//! units, `servers` decides when a server GamePause starts itself may start, and
+//! `verification` runs the round-trip test.
 
 mod provider_work;
+mod servers;
 mod verification;
 
 pub use verification::{VerifyReport, VerifyStep};
@@ -112,6 +114,16 @@ pub struct Engine<B: Backend> {
     pause_shared: bool,
     /// The last look at how busy each API-held server is.
     server_activity: std::collections::BTreeMap<String, ActivityReading>,
+    /// Servers GamePause starts itself; idle until the watcher opens it.
+    servers: crate::supervisor::Supervisor,
+    start_gate: servers::StartGate,
+    /// Servers whose start was in progress when the current hold arrived and
+    /// is not confirmed gone, by name. The GPU does not count as free.
+    starting: Vec<String>,
+    /// A verified pause was not announced because of `starting`.
+    unannounced: bool,
+    /// Install folders of the known games.
+    known_games: Vec<String>,
     provider_now: Duration,
     progress: Option<Box<dyn FnMut(Activity) + Send>>,
     quiet_since: Option<f64>,
@@ -187,6 +199,11 @@ impl<B: Backend> Engine<B> {
             hold_generation: 0,
             pause_shared,
             server_activity: Default::default(),
+            servers: Default::default(),
+            start_gate: servers::StartGate::new(pause_shared),
+            starting: vec![],
+            unannounced: false,
+            known_games: vec![],
             provider_now: Duration::ZERO,
             progress: None,
             quiet_since: None,
@@ -249,6 +266,11 @@ impl<B: Backend> Engine<B> {
         Vec::new()
     }
     pub fn pause_verified(&self) -> bool {
+        self.starting.is_empty() && self.engines_paused()
+    }
+    /// Every captured engine is verified paused. A server that is still being
+    /// started is not one of them, see [`Self::pause_verified`].
+    fn engines_paused(&self) -> bool {
         if self.resume_pending
             || self
                 .coordinator_memory
@@ -626,7 +648,8 @@ impl<B: Backend> Engine<B> {
         let nothing_running = self.activity == Activity::Watching
             && self.holds.active()
             && !control.any_provider_enabled()
-            && !self.pending();
+            && !self.pending()
+            && self.starting.is_empty();
         let paused = nothing_running
             || (matches!(
                 self.activity,
@@ -666,9 +689,15 @@ impl<B: Backend> Engine<B> {
                             .iter()
                             .find(|report| report.id == provider.id())
                             .map_or(crate::coordinator::State::Uncaptured, |report| report.state),
-                        paused_verified: paused || self.engine_paused(provider.id()),
+                        paused_verified: paused
+                            || (self.engine_paused(provider.id())
+                                && !self
+                                    .starting
+                                    .iter()
+                                    .any(|name| name == provider.display_name())),
                         reports_activity: provider.api_hold().is_some(),
                         activity: self.server_activity.get(provider.id()).copied(),
+                        server: self.server_status(provider.id()).cloned(),
                     })
                     .collect(),
                 generation: self.hold_generation,
@@ -755,6 +784,7 @@ impl<B: Backend> Engine<B> {
         self.resume_grace = true;
         self.retry_at = 0.;
         self.quiet_since = None;
+        self.start_gate.interrupted();
         self.gameplay.invalidate_offer();
         self.provider_statuses.clear();
         self.set_activity(Activity::DetectionUnavailable);
@@ -825,6 +855,7 @@ impl<B: Backend> Engine<B> {
     pub fn take_events(&mut self) -> Vec<String> {
         let mut events = self.custom_runtime.take_events();
         events.extend(self.holds.take_events());
+        events.extend(self.servers.take_log());
         events
     }
     pub fn request_manual_pause(&mut self) {
@@ -917,15 +948,18 @@ impl<B: Backend> Engine<B> {
             } else if !self.pending() {
                 self.pause_shared = false;
             }
+            self.halt_starts();
             let watched = self.watch_holds();
             if watched.is_err()
                 || self.provider_work_ready(Intent::Pause, now)
-                || self.pause_verified()
+                || self.engines_paused()
             {
                 let result = watched.and_then(|()| self.pause_guarded(&mut || false));
                 self.attempt(result, now);
             }
         } else if self.pending() {
+            self.starting.clear();
+            self.unannounced = false;
             let since = *self.quiet_since.get_or_insert(now);
             // The delay absorbs game relaunches. A program that only borrowed
             // the GPU and says it is done needs none.
@@ -968,6 +1002,8 @@ impl<B: Backend> Engine<B> {
             }
         } else {
             self.resume_grace = false;
+            self.starting.clear();
+            self.unannounced = false;
             self.set_activity(Activity::Watching);
             self.last_error.clear();
             self.provider_statuses.clear();
@@ -1038,6 +1074,7 @@ impl<B: Backend> Engine<B> {
             self.gameplay.revoke();
         }
         self.notice_holds();
+        self.note_start_gate(evidence.as_ref(), now);
         self.gameplay.reconcile(evidence.as_ref());
         let Some(evidence) = evidence.filter(|e| e.reliable()) else {
             self.quiet_since = None;
@@ -1148,13 +1185,8 @@ impl<B: Backend> Engine<B> {
         if !self.control_config().any_provider_enabled() {
             bail!("No AI provider is enabled; no pause was started");
         }
-        if self.pause_verified() && self.activity != Activity::Recovery {
-            self.set_activity(if self.paused_by_hand() {
-                Activity::ManualHold
-            } else {
-                Activity::Paused
-            });
-            self.message = self.paused_message();
+        if self.engines_paused() && self.activity != Activity::Recovery {
+            self.show_paused();
             return Ok(());
         }
         let fresh = !self.pending();
@@ -1164,6 +1196,20 @@ impl<B: Backend> Engine<B> {
         }
         // A pause that found nothing loaded is not a success to announce.
         if !self.nothing_held() {
+            self.unannounced = true;
+        }
+        self.show_paused();
+        Ok(())
+    }
+    /// The engines are paused. That is only the whole truth once no server is
+    /// still being started.
+    fn show_paused(&mut self) {
+        if !self.starting.is_empty() {
+            self.set_activity(Activity::Unloading);
+            self.message = self.starting_message();
+            return;
+        }
+        if std::mem::take(&mut self.unannounced) {
             self.pause_completions += 1;
         }
         self.set_activity(if self.paused_by_hand() {
@@ -1172,7 +1218,6 @@ impl<B: Backend> Engine<B> {
             Activity::Paused
         });
         self.message = self.paused_message();
-        Ok(())
     }
     pub fn restore(&mut self, cancelled: &mut dyn FnMut() -> bool) -> Result<()> {
         self.retry_providers();
