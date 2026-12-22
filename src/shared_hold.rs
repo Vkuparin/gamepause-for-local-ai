@@ -199,7 +199,10 @@ impl Inner {
         } else {
             return Ok(());
         };
-        refuse("already_held", format!("Something else already needs the GPU: {who}"))
+        refuse(
+            "already_held",
+            format!("Something else already needs the GPU: {who}"),
+        )
     }
     /// Refuses unless every engine that reports its use was idle this long.
     fn require_idle(&self, wanted: u64) -> Answer<()> {
