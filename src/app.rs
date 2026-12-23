@@ -530,9 +530,17 @@ impl Backend for OptionalBackend {
             .map_or(0, |backend| backend.captured_bytes())
     }
 }
+/// Most errors already end by saying that recovery was retained.
+fn restore_failed(error: &str) -> String {
+    if error.ends_with("recovery retained") {
+        format!("Restore failed: {error}.")
+    } else {
+        format!("Restore failed: {error}. Recovery retained.")
+    }
+}
 fn restore_outcome<B: Backend>(engine: &Engine<B>, result: &Result<()>) -> String {
     if let Err(error) = result {
-        format!("Restore failed: {error:#}. Recovery retained.")
+        restore_failed(&format!("{error:#}"))
     } else if engine.pending() {
         "Restore interrupted or deferred; recovery retained.".into()
     } else {
@@ -1130,8 +1138,7 @@ fn run(
                             "Gameplay approval ended; recovery retained under normal game guards."
                                 .into();
                     } else if engine.activity == Activity::PartialFailure {
-                        feedback.restoration =
-                            format!("Restore failed: {}. Recovery retained.", engine.last_error);
+                        feedback.restoration = restore_failed(&engine.last_error);
                     }
                 }
                 shared.activity = engine.activity;

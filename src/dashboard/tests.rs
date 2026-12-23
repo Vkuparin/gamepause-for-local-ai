@@ -539,13 +539,83 @@ fn ui_bridge_hides_reopens_and_stops_without_backend() {
 #[test]
 fn activity_is_bounded_and_unchanged_frames_add_no_events() {
     let mut log = ActivityLog::new();
-    log.record("same".into());
-    log.record("same".into());
+    let lines = |lines: &[&str]| lines.iter().map(|line| line.to_string()).collect();
+    log.record(lines(&["games", "engine: ready"]));
+    assert!(log.entries.is_empty(), "the page shows the first state");
+    log.record(lines(&["games", "engine: failed"]));
+    log.record(lines(&["games", "engine: failed"]));
     assert_eq!(log.entries.len(), 1);
+    assert!(
+        log.entries[0].ends_with("  engine: failed"),
+        "only what changed"
+    );
+    log.record(lines(&["games"]));
+    assert_eq!(log.entries.len(), 1, "a line that went away is no event");
     for index in 0..300 {
-        log.record(format!("event {index}"));
+        log.record(vec![format!("event {index}")]);
     }
     assert_eq!(log.entries.len(), 160);
+}
+/// A failed release is told once, with its reason and no countdown in the history.
+#[test]
+fn a_failure_is_shown_once_on_the_activity_page() {
+    let s = failed_release();
+    let summary = crate::presentation::summarize(&s);
+    let text = summary.ai_text();
+    assert_eq!(text.matches("MiB short").count(), 1, "{text}");
+    assert!(text.contains("Next automatic try within 57 s."), "{text}");
+    let events = crate::presentation::event_lines(&s).join("\n");
+    assert_eq!(events.matches("MiB short").count(), 1, "{events}");
+    assert!(!events.contains("Next automatic try"), "{events}");
+    let command = &s.commands.latest.as_ref().unwrap().message;
+    assert!(crate::presentation::repeats_failure(&s, command));
+    let mut other = s.clone();
+    other.message = "Settings could not be read".into();
+    assert!(
+        crate::presentation::summarize(&other)
+            .ai_text()
+            .contains("Settings could not be read"),
+        "another problem still shows"
+    );
+    let mut hidden = s;
+    hidden.config.providers.pop();
+    assert!(
+        crate::presentation::summarize(&hidden)
+            .ai_text()
+            .contains("MiB short"),
+        "a failure without its own row stays in the message"
+    );
+}
+/// A Basalt server that GamePause starts could not load its model.
+fn failed_release() -> Shared {
+    let mut s = fixture();
+    s.active_games.clear();
+    s.restore_offer = None;
+    s.activity = Activity::PartialFailure;
+    let mut server = sample_api_hold("basalt-1");
+    if let crate::config::Provider::Custom { profile, .. } = &mut server {
+        profile.managed_start.enabled = true;
+    }
+    s.config.providers = vec![server];
+    let error = "the model did not load: it is 773 MiB short of GPU memory (needs 9720, has 8947). \
+         Close other programs that use the GPU, or lower the server's maximum context. \
+         Server log: managed-basalt-1.log in the data folder";
+    s.message = format!("Restore failed — AI not restored: Basalt: {error}; recovery retained");
+    s.commands.local(
+        Outcome::Failed,
+        format!("Restore failed: Basalt: {error}; recovery retained."),
+    );
+    s.provider_statuses = vec![Report {
+        id: "basalt-1".into(),
+        kind: Kind::Custom,
+        guarantee: Guarantee::SupportedFields,
+        state: State::Failed,
+        pending: true,
+        error: error.into(),
+        retry_seconds: Some(57),
+        note: String::new(),
+    }];
+    s
 }
 #[test]
 fn all_pages_and_states_render_at_supported_sizes_and_dpi() {
@@ -747,7 +817,7 @@ fn compact_provider_settings_fit_the_reported_window_without_expanding_details()
 #[test]
 #[ignore = "opens an isolated renderer window for visual review"]
 fn ui_design_review_snapshots() {
-    const STAGES: usize = 25;
+    const STAGES: usize = 26;
     struct Review {
         d: Dashboard,
         stage: usize,
@@ -940,6 +1010,19 @@ fn ui_design_review_snapshots() {
                     }
                     self.d.edit_config = s.config.clone();
                 }
+                25 => {
+                    if self.frames == 0 {
+                        self.d.log = ActivityLog::new();
+                    }
+                    s = failed_release();
+                    if self.frames < 3 {
+                        s.provider_statuses[0].state = State::Restoring;
+                        s.provider_statuses[0].error.clear();
+                        s.message = "Restoring AI".into();
+                        s.commands = Default::default();
+                    }
+                    self.d.page = Page::Activity;
+                }
                 17 => {
                     s.activity = Activity::Capturing;
                     s.pending = false;
@@ -995,7 +1078,7 @@ fn ui_design_review_snapshots() {
         }),
     )
     .unwrap();
-    assert!(std::path::Path::new("scratch/ui-review/24.png").exists());
+    assert!(std::path::Path::new("scratch/ui-review/25.png").exists());
 }
 
 #[test]

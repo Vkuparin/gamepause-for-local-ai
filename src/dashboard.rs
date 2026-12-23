@@ -273,20 +273,7 @@ impl Dashboard {
             self.edit_base = s.config.clone();
             self.edit_revision = s.revision;
         }
-        let summary = crate::presentation::summarize(s);
-        let command = s
-            .commands
-            .latest
-            .as_ref()
-            .map_or_else(String::new, |result| {
-                format!("\nCommand {}: {}", result.outcome.label(), result.message)
-            });
-        self.log.record(format!(
-            "{}\n{}{}",
-            summary.games,
-            summary.ai_text(),
-            command
-        ));
+        self.log.record(crate::presentation::event_lines(s));
         // Help never replaces an open dialog and what was typed in it.
         if self.modal.is_none() && ctx.input(|i| i.key_pressed(Key::F1)) {
             self.modal = Some(Modal::Help);
@@ -432,7 +419,15 @@ impl Dashboard {
                         }
                     });
             });
-        if let Some((message, error)) = self.toast.message(s, Instant::now()) {
+        // The Activity page shows a failed operation itself.
+        let on_page = |message: &str| {
+            self.page == Page::Activity && crate::presentation::repeats_failure(s, message)
+        };
+        if let Some((message, error)) = self
+            .toast
+            .message(s, Instant::now())
+            .filter(|(message, _)| !on_page(message))
+        {
             let message = message.to_owned();
             Area::new(Id::new("toast"))
                 .anchor(Align2::CENTER_BOTTOM, [0.0, -76.0])

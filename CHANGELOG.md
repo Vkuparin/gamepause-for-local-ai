@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- When a Basalt server cannot load its model after a pause, GamePause now says why if the server tells it, for example how much GPU memory is missing, and where the server's log is. It used to say only that the server reported an error.
+- The Activity page shows a failure once. **Recent events** lists only what changed, without repeating the whole status each time.
+- **Open server log folder** on the Activity page, when GamePause starts a server.
+
+The new message was tested with a simulated server, not with a real failed load.
+
 ## 2.11.0 - 2026-12-23
 
 **Stop AI for updates** in the tray menu and on the dashboard. A normal pause only unloads the models of LM Studio, Ollama and a Basalt server held through its API; the programs keep running and lock their files. The new command pauses AI as usual and then [closes those programs too](https://github.com/Vkuparin/gamepause-for-local-ai/blob/main/docs/USAGE.md#stopping-ai-for-updates), so that you can update them. They stay closed until you choose **Resume AI**, also after a restart of GamePause or Windows.

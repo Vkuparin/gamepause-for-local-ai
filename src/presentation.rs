@@ -146,6 +146,52 @@ pub fn status(s: &Shared) -> Status {
         look,
     }
 }
+/// The longest error a provider row shows; the worker log has all of it.
+const EXCERPT: usize = 300;
+/// Whether `text` only repeats failures that the provider rows already show
+/// in full.
+pub fn repeats_failure(shared: &Shared, text: &str) -> bool {
+    let mut failed = shared
+        .provider_statuses
+        .iter()
+        .filter(|report| !report.error.is_empty())
+        .peekable();
+    failed.peek().is_some()
+        && failed.all(|report| {
+            report.error.chars().count() <= EXCERPT
+                && text.contains(&report.error)
+                && shared
+                    .config
+                    .providers
+                    .iter()
+                    .any(|provider| provider.enabled() && provider.id() == report.id)
+        })
+}
+/// The facts whose changes belong in the event history: one line each, with
+/// no advice and no countdown.
+pub fn event_lines(shared: &Shared) -> Vec<String> {
+    let summary = summarize_with(shared, false);
+    let mut lines = vec![summary.games];
+    lines.extend(summary.provider.lines().map(str::to_owned));
+    lines.push(summary.reason);
+    if let Some(result) = &shared.commands.latest {
+        lines.push(command_line(shared, result));
+    }
+    lines.retain(|line| !line.is_empty());
+    lines
+}
+/// The last command and its result, without a failure shown elsewhere.
+pub fn command_line(shared: &Shared, result: &crate::commands::CommandResult) -> String {
+    if repeats_failure(shared, &result.message) {
+        format!("Last command: {}.", result.outcome.label())
+    } else {
+        format!(
+            "Last command ({}): {}",
+            result.outcome.label(),
+            result.message
+        )
+    }
+}
 impl Summary {
     pub fn ai_text(&self) -> String {
         format!(
@@ -161,6 +207,9 @@ impl Summary {
     }
 }
 pub fn summarize(shared: &Shared) -> Summary {
+    summarize_with(shared, true)
+}
+fn summarize_with(shared: &Shared, countdown: bool) -> Summary {
     let detected = shared.discovery_ready
         && shared.detection_ok
         && !shared.disabled
@@ -239,7 +288,7 @@ pub fn summarize(shared: &Shared) -> Summary {
         if !shared.active_games.is_empty() {
             "Resume AI opens a Cancel-default gameplay warning. Otherwise wait for games to exit."
         } else {
-            "Resume AI retries recovery immediately; normal guards still apply."
+            "Resume AI tries again right away, unless a game is running."
         }
     } else if activity == Activity::WaitingForInference {
         "Wait for current inference to finish; GamePause retries automatically."
@@ -250,16 +299,20 @@ pub fn summarize(shared: &Shared) -> Summary {
     };
     Summary {
         games,
-        provider: provider_lines(shared, headline),
+        provider: provider_lines(shared, headline, countdown),
         next: if shared.config.any_provider_enabled() || shared.pending {
             next.into()
         } else {
             "Enable a provider in Advanced settings before controlling AI.".into()
         },
-        reason: shared.message.clone(),
+        reason: if repeats_failure(shared, &shared.message) {
+            String::new()
+        } else {
+            shared.message.clone()
+        },
     }
 }
-fn provider_lines(shared: &Shared, fallback: &str) -> String {
+fn provider_lines(shared: &Shared, fallback: &str, countdown: bool) -> String {
     use crate::{coordinator::State, provider::Kind};
     // Process evidence is only as good as the last scan.
     let detected = shared.discovery_ready
@@ -329,7 +382,7 @@ fn provider_lines(shared: &Shared, fallback: &str) -> String {
                 State::Restored => "restoration verified; current residency is not polled.",
                 State::Deferred if report.pending => "operation deferred; recovery pending.",
                 State::Deferred => "waiting for inference; pause is not complete.",
-                State::Failed if report.pending => "operation failed; recovery retained.",
+                State::Failed if report.pending => "failed; GamePause keeps what it saved.",
                 State::Failed => "operation failed; completed protection is not established.",
             };
             if report.note == crate::ollama_session::NOT_RUNNING
@@ -347,12 +400,20 @@ fn provider_lines(shared: &Shared, fallback: &str) -> String {
                 let mut error = report.error.chars();
                 let excerpt = error
                     .by_ref()
-                    .take(300)
+                    .take(EXCERPT)
                     .map(|ch| if ch.is_whitespace() { ' ' } else { ch })
                     .collect::<String>();
-                text.push_str(&format!(" {excerpt}"));
+                // Errors read on after a colon elsewhere; here they start a sentence.
+                let mut letters = excerpt.chars();
+                if let Some(first) = letters.next() {
+                    text.push(' ');
+                    text.extend(first.to_uppercase());
+                    text.push_str(letters.as_str());
+                }
                 if error.next().is_some() {
                     text.push_str("...");
+                } else if !excerpt.ends_with(['.', '!', '?']) {
+                    text.push('.');
                 }
             }
             if !report.note.is_empty() {
@@ -361,8 +422,8 @@ fn provider_lines(shared: &Shared, fallback: &str) -> String {
             if report.kind == Kind::Ollama {
                 text.push_str(" Load options and conversations are not preserved.");
             }
-            if let Some(seconds) = report.retry_seconds {
-                text.push_str(&format!(" Retry backoff at last update: {seconds}s."));
+            if let Some(seconds) = report.retry_seconds.filter(|_| countdown) {
+                text.push_str(&format!(" Next automatic try within {seconds} s."));
             }
             text
         })
@@ -427,16 +488,11 @@ mod tests {
                 .contains("LM Studio: restoration verified; current residency is not polled.")
         );
         assert!(
-            summary
-                .provider
-                .contains("Ollama: operation failed; recovery retained.")
+            summary.provider.contains(
+                "Ollama: failed; GamePause keeps what it saved. Fixture digest mismatch."
+            )
         );
-        assert!(summary.provider.contains("fixture digest mismatch"));
-        assert!(
-            summary
-                .provider
-                .contains("Retry backoff at last update: 10s")
-        );
+        assert!(summary.provider.contains("Next automatic try within 10 s."));
         for provider in &mut shared.config.providers {
             if let crate::config::Provider::Ollama { enabled, .. } = provider {
                 *enabled = false;

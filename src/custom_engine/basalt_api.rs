@@ -251,8 +251,71 @@ pub enum Pause {
 pub enum Wake {
     Awake,
     Busy,
-    /// 503, with a description that quotes nothing from the server.
-    Failed(&'static str),
+    /// 503. The reason quotes nothing from the server but two numbers.
+    Failed(LoadFailure),
+}
+/// Why the server could not load its model, as far as its answer says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadFailure {
+    /// The free GPU memory is smaller than the server's settings need.
+    GpuMemory {
+        needs_mib: u64,
+        free_mib: u64,
+    },
+    NoRam,
+    NotLoaded,
+    Unexplained,
+}
+impl LoadFailure {
+    fn parse(body: &[u8]) -> Self {
+        let Ok(body) = serde_json::from_slice::<Value>(body) else {
+            return Self::Unexplained;
+        };
+        match body.get("status").and_then(Value::as_str) {
+            Some("no ram") => return Self::NoRam,
+            Some("not loaded") => return Self::NotLoaded,
+            _ => (),
+        }
+        body.pointer("/error/message")
+            .and_then(Value::as_str)
+            .and_then(Self::gpu_memory)
+            .unwrap_or(Self::Unexplained)
+    }
+    /// The engine's own words: `... needs 9720 MiB, 8947 MiB available; ...`.
+    fn gpu_memory(message: &str) -> Option<Self> {
+        message.match_indices(" needs ").find_map(|(at, word)| {
+            let (needs, rest) = message[at + word.len()..].split_once(" MiB, ")?;
+            let (free, _) = rest.split_once(" MiB available")?;
+            let number = |text: &str| {
+                (text.len() <= 9 && text.bytes().all(|c| c.is_ascii_digit()))
+                    .then(|| text.parse::<u64>().ok())
+                    .flatten()
+            };
+            let (needs_mib, free_mib) = (number(needs)?, number(free)?);
+            (needs_mib > free_mib).then_some(Self::GpuMemory {
+                needs_mib,
+                free_mib,
+            })
+        })
+    }
+}
+impl std::fmt::Display for LoadFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::GpuMemory {
+                needs_mib,
+                free_mib,
+            } => write!(
+                formatter,
+                "it is {} MiB short of GPU memory (needs {needs_mib}, has {free_mib}). \
+                 Close other programs that use the GPU, or lower the server's maximum context",
+                needs_mib.saturating_sub(*free_mib)
+            ),
+            Self::NoRam => formatter.write_str("there is not enough free memory (RAM)"),
+            Self::NotLoaded => formatter.write_str("the server did not say why"),
+            Self::Unexplained => formatter.write_str("the server reported an error"),
+        }
+    }
 }
 
 /// A client for one profile's saved address and key.
@@ -344,18 +407,7 @@ impl Client {
         let (status, body) = self.send("/wake", Some("{}"), self.wake_deadline)?;
         match status {
             409 => Ok(Wake::Busy),
-            503 => Ok(Wake::Failed(
-                match serde_json::from_slice::<Value>(&body)
-                    .ok()
-                    .as_ref()
-                    .and_then(|body| body.get("status"))
-                    .and_then(Value::as_str)
-                {
-                    Some("no ram") => "there is not enough free memory to load its model",
-                    Some("not loaded") => "its model could not be loaded",
-                    _ => "it reported an error while loading its model",
-                },
-            )),
+            503 => Ok(Wake::Failed(LoadFailure::parse(&body))),
             _ => match success(status, &body)?
                 .get("status")
                 .and_then(Value::as_str)

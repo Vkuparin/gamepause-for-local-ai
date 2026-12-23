@@ -15,20 +15,33 @@ use std::{
 };
 pub(super) struct ActivityLog {
     pub(super) entries: VecDeque<String>,
-    pub(super) last: String,
+    /// What was true at the last frame; `None` before the first one.
+    pub(super) last: Option<Vec<String>>,
 }
 impl ActivityLog {
     pub(super) fn new() -> Self {
         Self {
             entries: VecDeque::new(),
-            last: String::new(),
+            last: None,
         }
     }
-    pub(super) fn record(&mut self, detail: String) {
-        if self.last == detail {
+    /// Adds the lines that were not there before as one event. The first call
+    /// only sets the starting point: the page shows that state already.
+    pub(super) fn record(&mut self, lines: Vec<String>) {
+        if self.last.as_ref() == Some(&lines) {
             return;
         }
-        self.last = detail.clone();
+        let Some(before) = self.last.replace(lines.clone()) else {
+            return;
+        };
+        let detail = lines
+            .into_iter()
+            .filter(|line| !before.contains(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if detail.is_empty() {
+            return;
+        }
         let mut local: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
         unsafe {
             windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut local);
@@ -116,6 +129,12 @@ impl Dashboard {
             if ui.button("Open logs folder").clicked() {
                 tray::request_folder(&self.shared, &self.folder.join("logs"));
             }
+            // A server that GamePause starts writes its log one level up.
+            if s.config.managed_servers().next().is_some()
+                && ui.button("Open server log folder").clicked()
+            {
+                tray::request_folder(&self.shared, &self.folder);
+            }
             if ui.button("Load recent worker log").clicked() {
                 self.worker_log = Some(
                     read_worker_log(&self.folder)
@@ -123,14 +142,16 @@ impl Dashboard {
                 );
             }
         });
-        ui.colored_label(p.muted,"Recent observed status changes while this dashboard is open. Detailed worker logs remain in the data folder.");
         ui.colored_label(
             p.muted,
             format!(
-                "Running GamePause {} (PID {}). Logs: {}",
+                "GamePause {} (PID {}). Data folder: {}",
                 env!("CARGO_PKG_VERSION"),
                 std::process::id(),
-                self.folder.display()
+                self.folder
+                    .display()
+                    .to_string()
+                    .trim_start_matches(r"\\?\")
             ),
         );
         if let Some(error) = crate::app::log_error(&self.folder) {
@@ -143,13 +164,13 @@ impl Dashboard {
             ui.label(&summary.games);
             ui.label(summary.ai_text());
             if let Some(result) = &s.commands.latest {
-                ui.label(format!(
-                    "Last command ({}): {}",
-                    result.outcome.label(),
-                    result.message
-                ));
+                ui.label(crate::presentation::command_line(s, result));
             }
-            if let Some(feedback) = &s.restore_feedback {
+            if let Some(feedback) = s
+                .restore_feedback
+                .as_ref()
+                .filter(|feedback| !crate::presentation::repeats_failure(s, &feedback.text()))
+            {
                 ui.label(feedback.text());
             }
             if let Some(report) = &s.verify_report {
@@ -163,6 +184,12 @@ impl Dashboard {
         p.card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.strong("Recent events");
+            if self.log.entries.is_empty() {
+                ui.colored_label(
+                    p.muted,
+                    "Nothing has changed since this window opened. Earlier events are in the worker log.",
+                );
+            }
             for entry in &self.log.entries {
                 ui.separator();
                 ui.add(Label::new(entry).wrap());

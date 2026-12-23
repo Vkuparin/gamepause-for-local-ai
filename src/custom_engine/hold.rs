@@ -568,6 +568,17 @@ impl<O: HoldOs, C: Clock> HoldAdapter<O, C> {
         Ok(())
     }
 
+    /// Where the server's own account of a failure is.
+    fn server_log(&self) -> String {
+        if self.profile.managed_start.enabled {
+            format!(
+                "Server log: {} in the data folder",
+                crate::supervisor::log_name(&self.binding.id)
+            )
+        } else {
+            "The server's own log has the details".into()
+        }
+    }
     fn wake(&mut self, snapshot: &mut HoldSnapshot) -> Result<()> {
         self.listener()?;
         match self.client.wake() {
@@ -575,7 +586,7 @@ impl<O: HoldOs, C: Clock> HoldAdapter<O, C> {
                 bail!("Basalt is busy and kept its hold; release will be tried again")
             }
             Ok(Wake::Failed(why)) => {
-                bail!("Basalt kept its hold because {why}; release will be tried again")
+                bail!("the model did not load: {why}. {}", self.server_log())
             }
             Err(fault @ (Fault::Refused(_) | Fault::NoRoute | Fault::Key)) => {
                 return Err(fault.into());

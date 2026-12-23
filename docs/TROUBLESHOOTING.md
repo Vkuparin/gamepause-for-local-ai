@@ -14,7 +14,7 @@ Open **Advanced > Basalt** and choose **Check configuration**.
 - **Held by another controller** means something else paused the server before GamePause did. Release it there; GamePause will not.
 
 - **Basalt did not report its version** means that the server has not loaded a model yet and its API description does not match 0.10. If the server is new enough, send it one request.
-- After a pause, Basalt may load its model as part of the release. If something else has taken the GPU memory by then, the release fails, and GamePause tries again.
+- After a pause, Basalt may load its model as part of the release. If something else has taken the GPU memory by then, the release fails, and GamePause tries again. When the server says how much is missing, **Activity** shows it, for example **773 MiB short of GPU memory**. Close other programs that use the GPU, or lower the server's maximum context if it happens often. If GamePause started the server, its output is in `managed-<server>.log` in the data folder: choose **Open server log folder** on the Activity page. Otherwise look in the server's own log.
 
 If GamePause [starts the server](USAGE.md#starting-the-server) and it does not come up, the Basalt page shows what it waits for.
 

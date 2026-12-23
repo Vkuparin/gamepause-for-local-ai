@@ -154,6 +154,11 @@ impl ServerStatus {
     }
 }
 
+/// The file in the data folder that holds a launched server's output.
+pub fn log_name(id: &str) -> String {
+    format!("managed-{id}.log")
+}
+
 /// Something the user should hear about once.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
@@ -394,10 +399,7 @@ impl Supervisor {
             .unwrap_or_default()
     }
     fn log_path(&self, id: &str) -> PathBuf {
-        self.folder
-            .clone()
-            .unwrap_or_default()
-            .join(format!("managed-{id}.log"))
+        self.folder.clone().unwrap_or_default().join(log_name(id))
     }
     /// The launched server verifiably does not answer. A key or an address
     /// that cannot be read proves nothing, and then its process is left alone.

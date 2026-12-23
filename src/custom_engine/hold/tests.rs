@@ -280,6 +280,39 @@ fn an_absent_server_is_a_quiet_session() {
 }
 
 #[test]
+fn a_failed_load_says_how_much_gpu_memory_is_missing_and_where_to_look() {
+    let error = |message: &str| {
+        let mut fixture = Fixture::held();
+        let body = serde_json::json!({"error": {"type": "server_error", "message": message}});
+        fixture
+            .server
+            .edit(|state| state.wake = [Scripted::Reply(503, body.to_string().leak())].into());
+        fixture.begin(Intent::Restore);
+        format!("{:#}", fixture.error(Intent::Restore))
+    };
+    let text = error(
+        "Secret-Model did not load: --max-context 1048576 needs 9720 MiB, 8947 MiB available; \
+         lower --max-context; the next request restarts it",
+    );
+    assert!(
+        text.contains("773 MiB short of GPU memory (needs 9720, has 8947)"),
+        "{text}"
+    );
+    assert!(text.contains("own log"), "{text}");
+    assert!(!text.contains("Secret") && !text.contains("--"), "{text}");
+    for other in [
+        "Secret-Model did not load: the file is damaged",
+        "it needs secret MiB, 12 MiB available",
+        "it needs 10 MiB, 12 MiB available",
+        "it needs 99999999999999999999 MiB, 12 MiB available",
+    ] {
+        let text = error(other);
+        assert!(text.contains("the server reported an error"), "{text}");
+        assert!(!text.to_lowercase().contains("secret"), "{text}");
+    }
+}
+
+#[test]
 fn a_refused_wake_keeps_the_hold_and_backs_off() {
     let mut fixture = Fixture::held();
     fixture.server.edit(|state| {
@@ -293,7 +326,7 @@ fn a_refused_wake_keeps_the_hold_and_backs_off() {
     fixture.begin(Intent::Restore);
     let usual = Duration::from_secs(10);
     let mut delays = vec![];
-    for expected in ["busy", "not enough free memory", "reported an error"] {
+    for expected in ["busy", "not enough free memory (RAM)", "reported an error"] {
         let error = fixture.error(Intent::Restore);
         let text = format!("{error:#}");
         assert!(text.contains(expected), "{text}");
