@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.11.0 - 2026-12-23
 
 **Stop AI for updates** in the tray menu and on the dashboard. A normal pause only unloads the models of LM Studio, Ollama and a Basalt server held through its API; the programs keep running and lock their files. The new command pauses AI as usual and then [closes those programs too](https://github.com/Vkuparin/gamepause-for-local-ai/blob/main/docs/USAGE.md#stopping-ai-for-updates), so that you can update them. They stay closed until you choose **Resume AI**, also after a restart of GamePause or Windows.
 

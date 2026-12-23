@@ -7,12 +7,12 @@
 | LM Studio | 0.4.25 | Full restore uses LM Studio's internal protocol, so a newer version can need a GamePause update. |
 | Ollama | 0.35.1, 0.40.0, 0.40.3 | One local GGUF model per run. Desktop shutdown/restart tested with 0.40.3 only. Embedding, vision and multi-model sessions have automated coverage only. |
 | llama.cpp, KoboldCpp | none yet | Stop and restart was tested with stand-in programs. |
-| Basalt 0.10 or later | 0.10.0 and 0.11.0, partly | 0.10.0: start, pause and hold [without a loaded model](#2100-servers-gamepause-starts---2026-12-22), and [an update to 0.11.0](#stop-ai-for-updates---2026-12-23-unreleased) with one. 0.11.0: start, pause and release with a loaded model. The rest has automated coverage with a stand-in server. |
+| Basalt 0.10 or later | 0.10.0 and 0.11.0, partly | 0.10.0: start, pause and hold [without a loaded model](#2100-servers-gamepause-starts---2026-12-22), and [an update to 0.11.0](#2110-stop-ai-for-updates---2026-12-23) with one. 0.11.0: start, pause and release with a loaded model. The rest has automated coverage with a stand-in server. |
 | Hermes managed runtime | llama.cpp b11370, CUDA | Native pause/start and Qwen3.8-27B-UD-Q4_K_M replay passed; live context and saved preferences matched. No broader Hermes release range claimed. |
 
 Using another version? **Advanced > Diagnostics** shows what GamePause can see, and a [report](https://github.com/Vkuparin/gamepause-for-local-ai/issues) with that output helps extend this table.
 
-## Stop AI for updates - 2026-12-23 (unreleased)
+## 2.11.0 Stop AI for updates - 2026-12-23
 
 Unit tests cover the order of pausing and stopping, a failed pause, a restart of GamePause, programs reopened in the meantime, unreadable start commands and records, both kinds of Basalt server and the relaxed checks after an update. One test stops and starts a real, harmless Windows program and confirms that its file can be written in between. The dashboard button was checked in rendered fixtures.
 
