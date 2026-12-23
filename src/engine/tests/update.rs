@@ -183,5 +183,18 @@ fn a_basalt_server_is_stopped_after_its_api_paused_it() {
             assert!(engine.message.contains("start it yourself"));
             assert_eq!(engine.take_server_notices().len(), 1);
         }
+        engine.take_events();
+        // The new version answers; that was asked for, not a gap.
+        server.restart();
+        engine.end_update_stop();
+        step(&mut engine, false, 101.);
+        step(&mut engine, false, 102.);
+        assert!(!engine.pending(), "{}", engine.message);
+        assert!(
+            !engine
+                .take_events()
+                .iter()
+                .any(|event| event.contains("gap"))
+        );
     }
 }

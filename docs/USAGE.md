@@ -61,6 +61,18 @@ Advanced pages share one draft: edit any fields, then **Save settings**, or **Di
 
 The warning also offers separate, initially unchecked **Ignore in future** choices. Only selected executable paths are saved. Saving exclusions and restoring AI have separate results: a failed preference save does not cancel your explicit restore choice. Ignoring a game alone never restores AI, and remembered games still guard ordinary recovery. CLI Restore and Test round-trip retain their normal game guards.
 
+**Test round-trip** runs the capture, unload and restore cycle on purpose for every enabled AI app, LM Studio first and then Ollama, and reports each step. It requires confirmation and no running game or pending recovery.
+
+The hint line under the state distinguishes a gaming pause, your own pause, the resume delay, waiting for a response to finish, and each kind of failure. A recovery journal alone does not mean AI has been unloaded, so unfinished recovery shows **AI NEEDS ATTENTION**, not **AI PAUSED**. Watching without a provider probe does not establish LM Studio availability. Partial failures retain recovery and never report a completed pause or restore.
+
+The basic dashboard shows enabled providers separately, including pending recovery and errors. Advanced settings is not required to see a failure. The tray menu shows only the overall state, such as **AI needs attention** with a one-line hint; open the dashboard for provider detail. **Models restored** describes completed work; current residency is not polled afterward. Retry backoff values describe the last update. Automatic retries leave completed healthy-provider work alone. CLI `status.json` includes the same evidence under `provider_outcomes`.
+
+Game detection continues while AI capture or loading is busy. If a recognized game starts during restoration, GamePause defers remaining loads after the current operation returns. A failed or timed-out fresh scan holds recovery. The dashboard can update detected games before the ongoing model operation finishes.
+
+After Windows resumes, GamePause refreshes discovery and process caches before controlling AI. Old scans and dialog approvals cannot authorize recovery. If a provider operation was already running when power changed, it can finish, but the next operation is held. Original captured settings and unfinished recovery remain saved. When a fresh, reliable scan confirms no games are running, the full configured recovery delay starts again; sleep time does not finish that delay. Manual holds remain in effect.
+
+A previous gameplay coexistence choice is held while discovery refreshes and is used again only after the same live process instances are verified. A new/relaunched game or failed/unknown detection revokes it. Restarting GamePause always revokes it. Observation mode leaves pending recovery bytes unchanged after resume. These rules have fixture and injected native-event coverage; actual computer sleep/wake and live provider restarts remain untested.
+
 ### Stopping AI for updates
 
 A pause frees the GPU, but LM Studio, Ollama and a Basalt server held through its API keep running without a model. A running program locks its files, so an update can fail or finish only in part. **Stop AI for updates**, in the tray menu and on the dashboard, pauses AI and then closes these programs as well. You can also use it while AI is already paused.
@@ -77,18 +89,6 @@ Nothing is closed before the pause is verified. If a program is busy or a pause 
 Everything stays closed until you choose **Resume AI**, even if you restart GamePause or Windows. Until then GamePause leaves AI alone: it does not close a program that an updater reopened, and it does not pause such a program for a game. The dashboard names what is running.
 
 On **Resume AI**, GamePause accepts a new version of a custom engine's program or of the Hermes engine at the same path. A changed start script or model file is still refused. If Ollama was closed by [its own reload protection](#background-ai-applications) for the current pause, resume AI first: that protection can only start the same version again.
-
-**Test round-trip** runs the capture, unload and restore cycle on purpose for every enabled AI app, LM Studio first and then Ollama, and reports each step. It requires confirmation and no running game or pending recovery.
-
-The hint line under the state distinguishes a gaming pause, your own pause, the resume delay, waiting for a response to finish, and each kind of failure. A recovery journal alone does not mean AI has been unloaded, so unfinished recovery shows **AI NEEDS ATTENTION**, not **AI PAUSED**. Watching without a provider probe does not establish LM Studio availability. Partial failures retain recovery and never report a completed pause or restore.
-
-The basic dashboard shows enabled providers separately, including pending recovery and errors. Advanced settings is not required to see a failure. The tray menu shows only the overall state, such as **AI needs attention** with a one-line hint; open the dashboard for provider detail. **Models restored** describes completed work; current residency is not polled afterward. Retry backoff values describe the last update. Automatic retries leave completed healthy-provider work alone. CLI `status.json` includes the same evidence under `provider_outcomes`.
-
-Game detection continues while AI capture or loading is busy. If a recognized game starts during restoration, GamePause defers remaining loads after the current operation returns. A failed or timed-out fresh scan holds recovery. The dashboard can update detected games before the ongoing model operation finishes.
-
-After Windows resumes, GamePause refreshes discovery and process caches before controlling AI. Old scans and dialog approvals cannot authorize recovery. If a provider operation was already running when power changed, it can finish, but the next operation is held. Original captured settings and unfinished recovery remain saved. When a fresh, reliable scan confirms no games are running, the full configured recovery delay starts again; sleep time does not finish that delay. Manual holds remain in effect.
-
-A previous gameplay coexistence choice is held while discovery refreshes and is used again only after the same live process instances are verified. A new/relaunched game or failed/unknown detection revokes it. Restarting GamePause always revokes it. Observation mode leaves pending recovery bytes unchanged after resume. These rules have fixture and injected native-event coverage; actual computer sleep/wake and live provider restarts remain untested.
 
 ## Command-line switches
 

@@ -7,7 +7,7 @@
 | LM Studio | 0.4.25 | Full restore uses LM Studio's internal protocol, so a newer version can need a GamePause update. |
 | Ollama | 0.35.1, 0.40.0, 0.40.3 | One local GGUF model per run. Desktop shutdown/restart tested with 0.40.3 only. Embedding, vision and multi-model sessions have automated coverage only. |
 | llama.cpp, KoboldCpp | none yet | Stop and restart was tested with stand-in programs. |
-| Basalt 0.10 or later | 0.10.0, partly | Start, pause and hold were tested live [without a loaded model](#2100-servers-gamepause-starts---2026-12-22). The rest has automated coverage with a stand-in server. |
+| Basalt 0.10 or later | 0.10.0 and 0.11.0, partly | 0.10.0: start, pause and hold [without a loaded model](#2100-servers-gamepause-starts---2026-12-22), and [an update to 0.11.0](#stop-ai-for-updates---2026-12-23-unreleased) with one. 0.11.0: start, pause and release with a loaded model. The rest has automated coverage with a stand-in server. |
 | Hermes managed runtime | llama.cpp b11370, CUDA | Native pause/start and Qwen3.8-27B-UD-Q4_K_M replay passed; live context and saved preferences matched. No broader Hermes release range claimed. |
 
 Using another version? **Advanced > Diagnostics** shows what GamePause can see, and a [report](https://github.com/Vkuparin/gamepause-for-local-ai/issues) with that output helps extend this table.
@@ -16,7 +16,16 @@ Using another version? **Advanced > Diagnostics** shows what GamePause can see, 
 
 Unit tests cover the order of pausing and stopping, a failed pause, a restart of GamePause, programs reopened in the meantime, unreadable start commands and records, both kinds of Basalt server and the relaxed checks after an update. One test stops and starts a real, harmless Windows program and confirms that its file can be written in between. The dashboard button was checked in rendered fixtures.
 
-Not tested: a real LM Studio, Ollama, Basalt, custom engine or Hermes, and a real update of any of them.
+Live test on 2026-12-23 with a test build and a Basalt 0.10.0 server that GamePause 2.10.0 had started, with a 30B model loaded:
+
+- The test build recognised the running server. **Stop AI for updates**, pressed in the dashboard, paused it and ended the start script, the server and the model process within about 2 seconds. Nothing listened on the port, and `basalt.exe` could be opened for writing.
+- The 0.11.0 files were installed. GamePause was quit and started again in between, and AI stayed stopped.
+- **Resume AI** started the server after the 30-second restore delay. 0.11.0 loaded the model and answered a text and an image request.
+- A normal **Pause AI** on 0.11.0 released the model and kept the server running. The model was loaded again after **Resume AI**.
+
+This found that the log called the requested stop a protection gap. Fixed.
+
+Not tested live: LM Studio, Ollama, custom engines, Hermes, a Basalt server that GamePause did not start, the tray menu item, and a restart of Windows while AI is stopped.
 
 ## 2.10.0 servers GamePause starts - 2026-12-22
 

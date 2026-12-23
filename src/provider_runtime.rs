@@ -576,11 +576,14 @@ impl CustomRuntime {
             .get(&snapshot.provider_id)
             .map_or_else(|| snapshot.note(), |hold| hold.note(snapshot))
     }
-    /// Protection gaps reported by the holds since the last call.
+    /// Protection gaps reported by the holds since the last call. A server
+    /// stopped for updates is gone because the user asked for it.
     pub fn take_events(&mut self) -> Vec<String> {
+        let updated = self.updated;
         self.holds
             .values_mut()
             .flat_map(|hold| hold.take_events())
+            .filter(|_| !updated)
             .collect()
     }
     fn adapter(

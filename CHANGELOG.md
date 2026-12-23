@@ -8,7 +8,7 @@
 - After such a stop, GamePause accepts a new version of a custom engine's program or of the Hermes engine when it restores AI. Changed model files are still refused.
 - `status.json` has the new field `stopped_for_update`.
 
-Tested with simulated engines and a harmless Windows program, not with a real LM Studio, Ollama, Basalt or Hermes update.
+Tested with a real Basalt 0.10.0 to 0.11.0 update. LM Studio, Ollama, custom engines and Hermes were tested only as simulations. See [what has been tested](https://github.com/Vkuparin/gamepause-for-local-ai/blob/main/docs/VALIDATION.md).
 
 ## 2.10.0 - 2026-12-22
 
