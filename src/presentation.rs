@@ -23,11 +23,13 @@ pub struct Status {
     pub hint: &'static str,
     pub look: Look,
 }
+const STOPPED: &str = "AI STOPPED";
 impl Status {
     /// Two tray header rows: the state, then the running game or the hint.
     pub fn tray_lines(&self) -> [String; 2] {
         let title = match self.look {
             Look::Running => "AI running",
+            Look::Paused if self.title == STOPPED => "AI stopped for updates",
             Look::Paused => "AI paused",
             Look::Loading => "Loading",
             Look::Attention => "AI needs attention",
@@ -71,6 +73,11 @@ pub fn status(s: &Shared) -> Status {
         Paused => (
             "AI PAUSED",
             "AI paused for gaming. Resume to load your model.",
+            Look::Paused,
+        ),
+        ManualHold if s.updating => (
+            STOPPED,
+            "Stopped for updates. Resume AI when you are done.",
             Look::Paused,
         ),
         ManualHold if s.external_holds.is_some() => (
@@ -126,7 +133,7 @@ pub fn status(s: &Shared) -> Status {
         let names = s
             .external_holds
             .as_ref()
-            .filter(|_| activity == ManualHold)?;
+            .filter(|_| activity == ManualHold && !s.updating)?;
         let mut rest = names.chars();
         let short: String = rest.by_ref().take(48).collect();
         let more = if rest.next().is_some() { "..." } else { "" };
@@ -193,6 +200,7 @@ pub fn summarize(shared: &Shared) -> Summary {
         Activity::WaitingForInference => "waiting for inference to finish; pause is not complete.",
         Activity::Unloading => "unloading captured AI; pause is not complete.",
         Activity::Paused => "paused for gaming; captured-model unload verified.",
+        Activity::ManualHold if shared.updating => "stopped for updates until you resume.",
         Activity::ManualHold if shared.external_holds.is_some() => {
             "paused for another program; captured-model unload verified."
         }
@@ -309,6 +317,7 @@ fn provider_lines(shared: &Shared, fallback: &str) -> String {
                 }
                 State::Uncaptured => "not captured; AI state unknown.",
                 State::Pausing => "pausing captured AI; unload not yet verified.",
+                State::Paused if shared.updating => "stopped for updates; recovery retained.",
                 State::Paused
                     if shared.activity == Activity::ManualHold
                         && shared.external_holds.is_none() =>

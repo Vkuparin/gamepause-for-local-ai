@@ -70,6 +70,7 @@ impl<B: Backend> Engine<B> {
     }
     /// Read before a step, which can end a restore and its delay.
     pub(super) fn note_start_gate(&mut self, evidence: Option<&GameEvidence>, now: f64) {
+        let updating = self.updating();
         let gate = &mut self.start_gate;
         let Some(evidence) = evidence.filter(|evidence| evidence.reliable()) else {
             gate.quiet_since = None;
@@ -81,6 +82,8 @@ impl<B: Backend> Engine<B> {
             gate.hold(game || self.manual_pause);
             Gate::Wait(if game {
                 "a game is running"
+            } else if updating {
+                "AI is stopped for updates"
             } else if self.manual_pause {
                 "AI is paused by you"
             } else {
@@ -175,6 +178,8 @@ impl<B: Backend> Engine<B> {
             .collect()
     }
     pub fn take_server_notices(&mut self) -> Vec<Notice> {
-        self.servers.take_notices()
+        let mut notices = self.servers.take_notices();
+        notices.append(&mut self.update_notices);
+        notices
     }
 }

@@ -446,6 +446,8 @@ pub struct Adapter<O, C = SystemClock> {
     startup_deadline: Cell<Option<Duration>>,
     /// Factual note surfaced after completion (e.g. external start while absent).
     runtime_note: RefCell<String>,
+    /// The user stopped AI for updates; a program at the same path is accepted.
+    updated: Cell<bool>,
 }
 
 impl<O: EngineOs> Adapter<O, SystemClock> {
@@ -493,7 +495,28 @@ impl<O: EngineOs, C: Clock> Adapter<O, C> {
             stop_deadline: Cell::new(None),
             startup_deadline: Cell::new(None),
             runtime_note: RefCell::new(String::new()),
+            updated: Cell::new(false),
         })
+    }
+
+    pub fn accept_updates(&self, accept: bool) {
+        self.updated.set(accept);
+    }
+
+    /// The launcher is the captured one. After a stop for updates, a replaced
+    /// program at the same path is too; a changed script still is not, because
+    /// the command it runs is what recovery verifies.
+    pub(super) fn same_launcher(
+        &self,
+        current: &LauncherEvidence,
+        stored: &LauncherEvidence,
+    ) -> bool {
+        current.matches(stored)
+            || (self.updated.get()
+                && stored.fingerprint.content.is_none()
+                && current.fingerprint.content.is_none()
+                && current.launcher == stored.launcher
+                && current.working_dir == stored.working_dir)
     }
 
     pub fn profile(&self) -> &CustomProfile {
@@ -1163,7 +1186,7 @@ impl<O: EngineOs, C: Clock> Adapter<O, C> {
                     "The launcher cannot be resolved ({e:#}); restore is held"
                 ))
             })?;
-        if !current.matches(&stored) {
+        if !self.same_launcher(&current, &stored) {
             self.launch_not_issued.set(true);
             return Err(ManualRetryRequired(
                 "The launcher changed since capture; resolve the change before restoring".into(),
@@ -1673,7 +1696,7 @@ impl<O: EngineOs, C: Clock> Runtime for Adapter<O, C> {
                                 "The launcher cannot be resolved ({e:#}); restore is held"
                             ))
                         })?;
-                    if !current.matches(&stored) {
+                    if !self.same_launcher(&current, &stored) {
                         return Err(ManualRetryRequired(
                             "The launcher changed since capture; resolve the change before \
                              restoring"

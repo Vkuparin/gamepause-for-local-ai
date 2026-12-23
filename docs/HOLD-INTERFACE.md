@@ -97,7 +97,7 @@ While GamePause manages a Basalt server, do not send `/pause` or `/wake` to that
 
 ### One engine
 
-`paused` waits for every managed engine, so a problem with one keeps it false. If you need only one engine out of the way, read its `paused_verified`. It is true when GamePause has verified that this engine is unloaded, stopped or not running, in a check that had already seen the newest hold. It is false while AI is being restored and when another controller holds the engine. `state` alone promises neither.
+`paused` waits for every managed engine, so a problem with one keeps it false. While the user has stopped AI for updates, GamePause pauses nothing, so `paused` turns false if an AI program is opened in the meantime. If you need only one engine out of the way, read its `paused_verified`. It is true when GamePause has verified that this engine is unloaded, stopped or not running, in a check that had already seen the newest hold. It is false while AI is being restored and when another controller holds the engine. `state` alone promises neither.
 
 ### How busy an engine is
 

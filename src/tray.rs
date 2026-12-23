@@ -227,6 +227,17 @@ fn command_items(state: &crate::app::Shared) -> Vec<(usize, String, u32)> {
                 MF_GRAYED
             },
         ),
+        (
+            Command::StopForUpdate as usize,
+            "Stop AI for updates".into(),
+            if state.updating {
+                MF_CHECKED | MF_GRAYED
+            } else if state.update_stop_available() {
+                0
+            } else {
+                MF_GRAYED
+            },
+        ),
         (0, String::new(), MF_SEPARATOR),
         (Command::OpenDashboard as usize, "Open GamePause".into(), 0),
         (Command::Quit as usize, "Quit".into(), 0),
@@ -392,6 +403,10 @@ unsafe fn menu(hwnd: HWND, ui: &UI) {
         let action = match command {
             Command::Pause => {
                 crate::app::request_core(&ui.shared, &ui.tx, CoreCommand::Pause);
+                None
+            }
+            Command::StopForUpdate => {
+                crate::app::request_update_stop(&ui.shared, &ui.tx);
                 None
             }
             Command::Resume => {

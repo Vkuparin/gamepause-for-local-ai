@@ -69,6 +69,7 @@ The dashboard orders LM Studio, Ollama, Hermes, then Other AI apps, and measures
 | `process_session.rs` | Generic process provider: stop/relaunch adapter, per-user sealed start commands and Win32 process control |
 | `custom_engine.rs` | Custom inference engines: typed profile, pure structural validation, preset templates, exact-identity process boundary, script launcher replay, bounded read-only HTTP probes, checkpointed adapter, read-only configuration check and allowlist diagnostic summary |
 | `shared_hold.rs` | Interface for other programs: status, owner-bound holds, their persistence and the script client |
+| `update_stop.rs` | Stops the programs a pause leaves running for an update and starts them again |
 | `supervisor.rs` | Starts opted-in Basalt servers, watches them and closes chosen programs for memory |
 | `ollama_expiry.rs` | Frozen-remaining and legacy absolute-deadline policies, persisted evidence validation and expiry outcomes |
 | `ollama_session.rs` | Typed coordinator adapter and bounded loopback HTTP; absent-service capture |
@@ -246,6 +247,17 @@ A server names no version before its first model load. `Client::version` then re
 - `server` in the shared hold status is `ServerStatus`; `interface_version` stays 1.
 - `cargo test --lib gpu_memory_in_use -- --ignored --nocapture` prints the GPU reading for comparison with the vendor's tool.
 
+### Stop AI for updates
+
+`engine/update.rs` decides when, `update_stop.rs` does the work behind its `Host` trait. It is a manual pause with a phase in `state.update.json`: `wanted` until the pause is verified, `stopped` until the user resumes, `resuming` until recovery is finished.
+
+- The start command of LM Studio and Ollama is sealed and saved before the program is stopped. If it cannot be read, the program is left running.
+- A Basalt server launched by the supervisor is ended through `Supervisor::stop_for_update`. Any other one is ended only if the process that listens on its port is the one the journaled API hold names, and it is never started again. `custom_engine/hold.rs` still controls no process.
+- While `stopped`, `step` returns before any provider work, because even an LM Studio status query can start it. `paused` in the hold interface is then true only if the last scan saw no engine running.
+- An unreadable record counts as `stopped`.
+- `resuming` relaxes two checks in memory: the fingerprint of a custom launcher that is a program at the same path, and the hash of the Hermes engine and gateway. The journal keeps the original evidence, and model files are always compared.
+- Ollama's Desktop lifecycle is pinned to an exact version, so it is off for a capture made for an update, and a pending one refuses the command.
+
 ### Shared hold interface
 
 `shared_hold` serves [other programs](HOLD-INTERFACE.md) on its own thread. That thread only touches `Registry`; it never reaches the engine or a provider. `Engine::notice_holds` reads the registry at the start of a step, `paused_by_hand` joins external holds with the manual pause, and `restore_checked` stops between units when a hold appears. `Engine::publish_holds` runs at the end of a tick. `paused` is reported only when that tick had seen the newest hold, and `set_activity` withdraws it as soon as a restore begins. `paused_verified` applies the same rule to one engine: its own journal entry and report must be complete, and `Registry::progress` withdraws it when a restore starts or detection is lost, but not while another engine is being worked on. Holds are saved in `holds.json` (version 1) before they count; an unknown format turns the interface off and leaves the file unchanged. A hold's public id is the start of its token digest, so it needs no field of its own. When `renew` changes the process, `acquired_at` moves too, because `pid_gone` compares it with the process start time.
@@ -354,6 +366,6 @@ Advanced edits use one config draft and existing validated atomic worker saves. 
 
 Table columns sort in memory on the UI thread; the Status column was removed because the hero and Running apps already name running games. Refresh moved to Advanced > Detection.
 
-The tray menu is a fixed set of quick controls: two state rows, the automatic-pausing toggle, Pause AI, Resume AI, Open GamePause and Quit. It does not grow with the Advanced preference and carries no provider details, command feedback, Refresh or diagnostic tools; those are dashboard-only. A unit test pins the order and requires each tray command to have a dashboard counterpart that needs no Advanced toggle.
+The tray menu is a fixed set of quick controls: two state rows, the automatic-pausing toggle, Pause AI, Resume AI, Stop AI for updates, Open GamePause and Quit. It does not grow with the Advanced preference and carries no provider details, command feedback, Refresh or diagnostic tools; those are dashboard-only. A unit test pins the order and requires each tray command to have a dashboard counterpart that needs no Advanced toggle.
 
 Focused UI tests render all typed activity states and pages at compact, normal and large sizes, with 100/125/150/175/200% scale factors. The single ignored `ui_design_review_snapshots` fixture renders fictional state, including all four looks and stand-in icon tiles, in its own eframe window and exports that window's framebuffer to `scratch/ui-review`. The framebuffer excludes the native caption, so caption tinting, real icon extraction in the running app and Windows 10 fallback are not covered by it. It has no watcher/provider and writes no configuration or recovery. It is intended for explicit visual review, not a batch of ignored tests. This is not physical multi-monitor, screen-reader or live provider acceptance.

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+**Stop AI for updates** in the tray menu and on the dashboard. A normal pause only unloads the models of LM Studio, Ollama and a Basalt server held through its API; the programs keep running and lock their files. The new command pauses AI as usual and then [closes those programs too](https://github.com/Vkuparin/gamepause-for-local-ai/blob/main/docs/USAGE.md#stopping-ai-for-updates), so that you can update them. They stay closed until you choose **Resume AI**, also after a restart of GamePause or Windows.
+
+- LM Studio, Ollama and a Basalt server that GamePause starts come back on **Resume AI**. A Basalt server that you started yourself is stopped, but you start it again yourself.
+- After such a stop, GamePause accepts a new version of a custom engine's program or of the Hermes engine when it restores AI. Changed model files are still refused.
+- `status.json` has the new field `stopped_for_update`.
+
+Tested with simulated engines and a harmless Windows program, not with a real LM Studio, Ollama, Basalt or Hermes update.
+
 ## 2.10.0 - 2026-12-22
 
 GamePause can now [start a Basalt server and keep it running](https://github.com/Vkuparin/gamepause-for-local-ai/blob/main/docs/USAGE.md#starting-the-server). This is off by default. Without it, GamePause works as before.

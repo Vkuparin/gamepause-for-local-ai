@@ -35,6 +35,7 @@ pub mod supervisor;
 mod theme;
 pub mod tray;
 pub mod ui_commands;
+pub mod update_stop;
 
 pub fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()

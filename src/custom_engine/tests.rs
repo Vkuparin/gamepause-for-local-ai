@@ -5091,3 +5091,32 @@ fn tampered_launcher_preserves_stopped_verified_and_restored_script_content_reco
     );
     assert_eq!(coord.runtime.os.launched.len(), 1);
 }
+
+#[test]
+fn a_stop_for_updates_accepts_a_new_program_but_not_a_new_script() {
+    let adapter = Adapter::new(
+        FakeOs::new(),
+        custom_binding(),
+        unmonitored_profile(),
+        Box::new(NoClaims),
+    )
+    .unwrap();
+    let evidence = |size: u64, content: Option<&str>| LauncherEvidence {
+        launcher: r"C:\AI\engine\server".into(),
+        working_dir: r"C:\AI\engine".into(),
+        fingerprint: FileFingerprint {
+            size,
+            modified: size,
+            content: content.map(str::to_owned),
+            identity: (1, size),
+        },
+    };
+    let (old, new) = (evidence(1, None), evidence(2, None));
+    assert!(!adapter.same_launcher(&new, &old));
+    adapter.accept_updates(true);
+    assert!(adapter.same_launcher(&new, &old));
+    let mut moved = new;
+    moved.launcher = r"C:\AI\other\server".into();
+    assert!(!adapter.same_launcher(&moved, &old));
+    assert!(!adapter.same_launcher(&evidence(2, Some("b")), &evidence(1, Some("a"))));
+}

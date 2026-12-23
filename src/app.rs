@@ -11,7 +11,7 @@ mod shared;
 pub use actions::remove_custom;
 pub use shared::{
     Action, Shared, SharedState, local_result, request_action, request_check_custom, request_core,
-    request_quit, request_verify, request_verify_custom,
+    request_quit, request_update_stop, request_verify, request_verify_custom,
 };
 
 use crate::{
@@ -342,6 +342,7 @@ pub fn main(console: bool) -> Result<()> {
         message: "Starting GamePause".into(),
         disabled: false,
         manual_pause: false,
+        updating: engine.updating(),
         external_holds: None,
         pending: engine.pending(),
         active_mode: config.mode == "active",
@@ -1032,6 +1033,11 @@ fn run(
                 .collect();
             engine.remember_games(records)?;
             engine.lm_closed = !frame.lm_running;
+            engine.seen = crate::engine::Seen {
+                lm: frame.lm_running,
+                ollama: frame.ollama_running,
+                listening: frame.basalt_listening.clone(),
+            };
             if inventory_ready && errors.is_empty() {
                 let mut guard_input = detection_input.clone();
                 guard_input.guarded = true;
@@ -1132,6 +1138,7 @@ fn run(
                 shared.message = engine.message.clone();
                 shared.disabled = engine.disabled;
                 shared.manual_pause = engine.paused_by_hand();
+                shared.updating = engine.updating();
                 shared.external_holds = engine.holds().names();
                 shared.pause_completions = engine.pause_completions;
                 shared.restore_completions = engine.restore_completions;
@@ -1152,6 +1159,7 @@ fn run(
                 shared.discovery_errors = errors.clone();
                 shared.commands.observe_engine(
                     engine.pause_verified(),
+                    engine.stopped_for_update(),
                     engine.pending(),
                     engine.failure(),
                     &engine.message,
@@ -1248,6 +1256,7 @@ pub(crate) fn status_payload<B: crate::lmstudio::Backend>(
         "installed_locations": installed_locations,
         "detection_disabled": engine.disabled,
         "manual_pause": engine.manual_pause,
+        "stopped_for_update": engine.stopped_for_update(),
         "external_holds": engine.holds().names(),
         "hold_interface": engine.holds().address().map(|pipe| json!({
             "version": crate::shared_hold::VERSION, "pipe": pipe})),

@@ -29,6 +29,8 @@ pub struct CommandResult {
 #[derive(Clone, Debug)]
 pub enum Waiting {
     Pause,
+    /// Completed by [`Commands::observe_engine`]'s `stopped`.
+    Update,
     Restore,
     GameplayRestore(String),
 }
@@ -129,12 +131,21 @@ impl Commands {
         };
         self.update(id, outcome, message);
     }
-    pub fn observe_engine(&mut self, paused: bool, pending: bool, error: &str, progress: &str) {
+    /// `stopped`: AI is stopped for updates, which outlasts the pause itself.
+    pub fn observe_engine(
+        &mut self,
+        paused: bool,
+        stopped: bool,
+        pending: bool,
+        error: &str,
+        progress: &str,
+    ) {
         let Some((id, waiting)) = self.waiting.clone() else {
             return;
         };
         let done = match waiting {
             Waiting::Pause => paused,
+            Waiting::Update => stopped,
             Waiting::Restore | Waiting::GameplayRestore(_) => !pending,
         };
         let prefix = match &waiting {
@@ -157,6 +168,8 @@ impl Commands {
                     "{prefix}{}",
                     match waiting {
                         Waiting::Pause => "AI pause completed and verified.",
+                        // It names what the user still has to do.
+                        Waiting::Update => progress,
                         Waiting::Restore | Waiting::GameplayRestore(_) =>
                             "AI restoration completed and verified.",
                     }
@@ -186,7 +199,7 @@ mod tests {
             id,
             Waiting::GameplayRestore("Selected Ignore preferences saved.".into()),
         ));
-        commands.observe_engine(false, true, "", "Restoring");
+        commands.observe_engine(false, false, true, "", "Restoring");
         assert!(
             commands
                 .latest
@@ -195,7 +208,7 @@ mod tests {
                 .message
                 .contains("Ignore preferences saved")
         );
-        commands.observe_engine(false, false, "", "Coexistence");
+        commands.observe_engine(false, false, false, "", "Coexistence");
         assert!(
             commands
                 .latest
@@ -234,7 +247,7 @@ mod tests {
         commands.waiting = Some((id, Waiting::Restore));
         commands.local(Outcome::Cancelled, "Picker cancelled.");
         commands.accept_inventory(3, true, "adapter failure");
-        commands.observe_engine(false, false, "", "Watching");
+        commands.observe_engine(false, false, false, "", "Watching");
         assert_eq!(
             commands.latest.as_ref().unwrap().message,
             "Picker cancelled."
@@ -250,10 +263,10 @@ mod tests {
         assert_eq!(commands.latest.as_ref().unwrap().outcome, Outcome::Failed);
         let id = commands.begin("Pause requested.");
         commands.waiting = Some((id, Waiting::Pause));
-        commands.observe_engine(false, true, "", "Unloading");
+        commands.observe_engine(false, false, true, "", "Unloading");
         assert_eq!(commands.latest.as_ref().unwrap().outcome, Outcome::Working);
-        commands.observe_engine(true, true, "", "Paused");
-        commands.observe_engine(false, false, "", "Watching");
+        commands.observe_engine(true, false, true, "", "Paused");
+        commands.observe_engine(false, false, false, "", "Watching");
         assert_eq!(
             commands.latest.as_ref().unwrap().outcome,
             Outcome::Completed

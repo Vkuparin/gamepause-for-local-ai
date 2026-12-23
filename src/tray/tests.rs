@@ -47,6 +47,7 @@ fn menu_is_the_same_quick_controls_with_or_without_advanced() {
                 crate::ui_commands::Command::Automation,
                 crate::ui_commands::Command::Pause,
                 crate::ui_commands::Command::Resume,
+                crate::ui_commands::Command::StopForUpdate,
                 crate::ui_commands::Command::OpenDashboard,
                 crate::ui_commands::Command::Quit,
             ]
@@ -473,4 +474,42 @@ fn notifications_follow_completions_not_countdowns_or_retry_states() {
     for kind in [StateKind::Paused, StateKind::Idle, StateKind::Attention] {
         assert_ne!(notification_flags(kind, true) & NIIF_RESPECT_QUIET_TIME, 0);
     }
+}
+
+#[test]
+fn stopping_for_updates_is_offered_until_it_is_in_effect() {
+    let mut state = crate::app::Shared {
+        active_mode: true,
+        discovery_ready: true,
+        detection_ok: true,
+        activity: Activity::Watching,
+        ..Default::default()
+    };
+    let flags = |state: &crate::app::Shared| {
+        command_items(state)
+            .into_iter()
+            .find(|item| item.0 == Command::StopForUpdate as usize)
+            .unwrap()
+            .2
+    };
+    assert_eq!(flags(&state), 0);
+    // A paused AI can still be stopped.
+    for activity in [Activity::Paused, Activity::ManualHold] {
+        state.activity = activity;
+        assert_eq!(flags(&state), 0, "{activity:?}");
+    }
+    state.activity = Activity::Unloading;
+    assert_eq!(flags(&state), MF_GRAYED);
+    state.activity = Activity::ManualHold;
+    state.manual_pause = true;
+    state.updating = true;
+    assert_eq!(flags(&state), MF_CHECKED | MF_GRAYED);
+    let resume = command_items(&state)
+        .into_iter()
+        .find(|item| item.0 == Command::Resume as usize)
+        .unwrap();
+    assert_eq!(resume.2, 0);
+    let status = crate::presentation::status(&state);
+    assert_eq!(status.title, "AI STOPPED");
+    assert!(status.hint.contains("Resume AI"));
 }

@@ -61,6 +61,23 @@ Advanced pages share one draft: edit any fields, then **Save settings**, or **Di
 
 The warning also offers separate, initially unchecked **Ignore in future** choices. Only selected executable paths are saved. Saving exclusions and restoring AI have separate results: a failed preference save does not cancel your explicit restore choice. Ignoring a game alone never restores AI, and remembered games still guard ordinary recovery. CLI Restore and Test round-trip retain their normal game guards.
 
+### Stopping AI for updates
+
+A pause frees the GPU, but LM Studio, Ollama and a Basalt server held through its API keep running without a model. A running program locks its files, so an update can fail or finish only in part. **Stop AI for updates**, in the tray menu and on the dashboard, pauses AI and then closes these programs as well. You can also use it while AI is already paused.
+
+| Engine | Stop AI for updates | Resume AI |
+|---|---|---|
+| LM Studio, Ollama | Closes the app and everything it started | Starts it again with the same command, then restores the models |
+| Basalt started by GamePause | Pauses it, then ends the server and its start script | Starts it again under your usual conditions |
+| Basalt started by you | Pauses it, then ends the server process. A program that started it and stays open is named, not closed | Start the server yourself |
+| Custom engines, other AI apps, the Hermes runtime | The pause already stops them | Starts them as after any pause |
+
+Nothing is closed before the pause is verified. If a program is busy or a pause fails, GamePause keeps trying and shows the reason. A program whose start command cannot be read is left running, and GamePause says so. The same goes for a Basalt server whose process cannot be identified, for example inside WSL or Docker, and for one that another program had paused. The Hermes app itself stays open, because restoring needs it; close it yourself if you update it by hand.
+
+Everything stays closed until you choose **Resume AI**, even if you restart GamePause or Windows. Until then GamePause leaves AI alone: it does not close a program that an updater reopened, and it does not pause such a program for a game. The dashboard names what is running.
+
+On **Resume AI**, GamePause accepts a new version of a custom engine's program or of the Hermes engine at the same path. A changed start script or model file is still refused. If Ollama was closed by [its own reload protection](#background-ai-applications) for the current pause, resume AI first: that protection can only start the same version again.
+
 **Test round-trip** runs the capture, unload and restore cycle on purpose for every enabled AI app, LM Studio first and then Ollama, and reports each step. It requires confirmation and no running game or pending recovery.
 
 The hint line under the state distinguishes a gaming pause, your own pause, the resume delay, waiting for a response to finish, and each kind of failure. A recovery journal alone does not mean AI has been unloaded, so unfinished recovery shows **AI NEEDS ATTENTION**, not **AI PAUSED**. Watching without a provider probe does not establish LM Studio availability. Partial failures retain recovery and never report a completed pause or restore.

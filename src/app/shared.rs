@@ -27,6 +27,8 @@ pub enum Action {
     PauseForGame {
         games: Vec<ActiveGame>,
     },
+    /// Pause, and also stop the programs a pause leaves running.
+    StopForUpdate,
     Resume,
     Restore,
     ConfirmedRestore {
@@ -95,6 +97,8 @@ pub struct Shared {
     pub disabled: bool,
     /// AI is held paused without a game: by the user or by another program.
     pub manual_pause: bool,
+    /// AI is being stopped, or is stopped, for updates.
+    pub updating: bool,
     /// The programs holding AI paused through the shared hold interface.
     pub external_holds: Option<String>,
     pub pending: bool,
@@ -229,7 +233,27 @@ pub fn request_quit(state: &SharedState, tx: &mpsc::Sender<Action>) {
         );
     }
 }
+/// Pause AI and stop its programs, so that they can be updated.
+pub fn request_update_stop(state: &SharedState, tx: &mpsc::Sender<Action>) {
+    let refused = match state.lock() {
+        Ok(shared) if shared.update_stop_available() => None,
+        Ok(shared) if shared.updating => Some("AI is already stopped for updates."),
+        Ok(shared) => Some(match shared.controls().availability().reason {
+            // The reason there may be about resuming.
+            _ if shared.detection_ok => "AI cannot be stopped for updates right now.",
+            reason => reason,
+        }),
+        Err(_) => return,
+    };
+    match refused {
+        Some(reason) => local_result(state, Outcome::Failed, reason),
+        None => request_action(state, tx, Action::StopForUpdate, "Stop AI for updates"),
+    }
+}
 impl Shared {
+    pub fn update_stop_available(&self) -> bool {
+        !self.updating && self.controls().can_pause_now()
+    }
     pub fn provider_pending(&self, kind: crate::provider::Kind) -> bool {
         (self.pending && self.provider_statuses.is_empty())
             || self

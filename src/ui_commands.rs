@@ -7,6 +7,7 @@ pub enum Command {
     Refresh = 106,
     Resume = 113,
     Pause = 114,
+    StopForUpdate = 115,
     Verify = 127,
     OpenFolder = 134,
     Quit = 135,
@@ -14,12 +15,13 @@ pub enum Command {
     Doctor = 151,
 }
 impl Command {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Automation,
         Self::Startup,
         Self::Refresh,
         Self::Resume,
         Self::Pause,
+        Self::StopForUpdate,
         Self::Verify,
         Self::OpenFolder,
         Self::Quit,

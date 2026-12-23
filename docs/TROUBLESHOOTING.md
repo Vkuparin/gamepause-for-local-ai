@@ -51,6 +51,12 @@ Verify **Automatically pause AI while gaming** is checked and the game is enable
 
 If the CLI is missing, install/bootstrap it in LM Studio or choose the file under **Advanced > LM Studio > LM Studio command-line tool (lms.exe)**. GamePause stays running and looks again every 30 seconds. Native API or WebSocket failures can indicate a port, token, server, or LM Studio protocol compatibility problem. Upgrading LM Studio may require an updated GamePause version.
 
+## An AI app cannot be updated while AI is paused
+
+A pause unloads models but leaves some programs running, and Windows locks the files of a running program. Choose **Stop AI for updates** in the tray menu, update the app, then choose **Resume AI**. See [Stopping AI for updates](USAGE.md#stopping-ai-for-updates).
+
+If GamePause says that its record of stopped programs is unreadable, start the programs yourself and choose **Resume AI**. The record is `state.update.json` in the data folder.
+
 ## AI does not restore
 
 Wait until every recognized game process exits, then allow the configured 30-second delay and model load time. Manual pause can hold a session open. Check `last_error` in `status.json` and the log. Reopen LM Studio if you closed it.

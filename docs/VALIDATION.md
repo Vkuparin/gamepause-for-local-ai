@@ -12,6 +12,12 @@
 
 Using another version? **Advanced > Diagnostics** shows what GamePause can see, and a [report](https://github.com/Vkuparin/gamepause-for-local-ai/issues) with that output helps extend this table.
 
+## Stop AI for updates - 2026-12-23 (unreleased)
+
+Unit tests cover the order of pausing and stopping, a failed pause, a restart of GamePause, programs reopened in the meantime, unreadable start commands and records, both kinds of Basalt server and the relaxed checks after an update. One test stops and starts a real, harmless Windows program and confirms that its file can be written in between. The dashboard button was checked in rendered fixtures.
+
+Not tested: a real LM Studio, Ollama, Basalt, custom engine or Hermes, and a real update of any of them.
+
 ## 2.10.0 servers GamePause starts - 2026-12-22
 
 **Live**, on Windows 11 with an RTX 5090 and an installed Basalt 0.10.0. A development build ran with a private data folder, its own pipe name and a second Basalt on a separate port. That Basalt had no model loaded, because the regular one used the GPU. `waitfor.exe` was the game.

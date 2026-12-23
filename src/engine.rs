@@ -6,8 +6,10 @@
 
 mod provider_work;
 mod servers;
+mod update;
 mod verification;
 
+pub use update::Seen;
 pub use verification::{VerifyReport, VerifyStep};
 
 #[cfg(test)]
@@ -124,6 +126,16 @@ pub struct Engine<B: Backend> {
     unannounced: bool,
     /// Install folders of the known games.
     known_games: Vec<String>,
+    /// "Stop AI for updates", also across a GamePause restart.
+    update: crate::update_stop::UpdateStop,
+    /// When the programs were stopped, on this process's clock.
+    update_since: Option<f64>,
+    /// Stopped for updates, and the last scan saw no engine running.
+    update_clear: bool,
+    update_events: Vec<String>,
+    update_notices: Vec<crate::supervisor::Notice>,
+    /// Set by the watcher from its last scan.
+    pub seen: Seen,
     provider_now: Duration,
     progress: Option<Box<dyn FnMut(Activity) + Send>>,
     quiet_since: Option<f64>,
@@ -157,6 +169,15 @@ impl<B: Backend> Engine<B> {
             Activity::Unknown
         };
         let pause_shared = recovery.is_some();
+        let update = crate::update_stop::UpdateStop::open(
+            path.with_extension("update.json"),
+            crate::update_stop::default_host(),
+        );
+        // An update can include a reboot; only the user ends it.
+        let manual_pause = matches!(
+            update.phase(),
+            crate::update_stop::Phase::Wanted | crate::update_stop::Phase::Stopped
+        );
         let claims = crate::ownership::SharedClaims::default();
         let mut process_runtime = crate::provider_runtime::ProcessRuntime::default();
         process_runtime.set_claims(claims.clone());
@@ -174,7 +195,7 @@ impl<B: Backend> Engine<B> {
             message: "Observing games".into(),
             last_error: String::new(),
             disabled: false,
-            manual_pause: false,
+            manual_pause,
             restore_failed: false,
             verify_report: None,
             pause_completions: 0,
@@ -204,6 +225,12 @@ impl<B: Backend> Engine<B> {
             starting: vec![],
             unannounced: false,
             known_games: vec![],
+            update,
+            update_since: None,
+            update_clear: false,
+            update_events: vec![],
+            update_notices: vec![],
+            seen: Seen::default(),
             provider_now: Duration::ZERO,
             progress: None,
             quiet_since: None,
@@ -441,6 +468,15 @@ impl<B: Backend> Engine<B> {
                 }
             }
         }
+        if self.updating() || self.accepts_updates() {
+            // Its restart demands the exact version that was closed, so an
+            // update uses the plain unload and `update_stop` instead.
+            for provider in &mut config.providers {
+                if let crate::config::Provider::Ollama { prevent_reload, .. } = provider {
+                    *prevent_reload = false;
+                }
+            }
+        }
         config
     }
     fn refresh_installed(&mut self) {
@@ -650,12 +686,16 @@ impl<B: Backend> Engine<B> {
             && !control.any_provider_enabled()
             && !self.pending()
             && self.starting.is_empty();
-        let paused = nothing_running
-            || (matches!(
-                self.activity,
-                Activity::Paused | Activity::ManualHold | Activity::Countdown
-            ) && self.pause_verified()
-                && !self.held_elsewhere());
+        let paused = if self.stopped_for_update() {
+            self.activity == Activity::ManualHold && self.update_clear()
+        } else {
+            nothing_running
+                || (matches!(
+                    self.activity,
+                    Activity::Paused | Activity::ManualHold | Activity::Countdown
+                ) && self.pause_verified()
+                    && !self.held_elsewhere())
+        };
         self.holds.publish(
             self.activity,
             crate::shared_hold::View {
@@ -690,7 +730,8 @@ impl<B: Backend> Engine<B> {
                             .find(|report| report.id == provider.id())
                             .map_or(crate::coordinator::State::Uncaptured, |report| report.state),
                         paused_verified: paused
-                            || (self.engine_paused(provider.id())
+                            || (!self.stopped_for_update()
+                                && self.engine_paused(provider.id())
                                 && !self
                                     .starting
                                     .iter()
@@ -856,6 +897,7 @@ impl<B: Backend> Engine<B> {
         let mut events = self.custom_runtime.take_events();
         events.extend(self.holds.take_events());
         events.extend(self.servers.take_log());
+        events.append(&mut self.update_events);
         events
     }
     pub fn request_manual_pause(&mut self) {
@@ -899,8 +941,10 @@ impl<B: Backend> Engine<B> {
         }
         self.refresh_installed();
         self.notice_holds();
+        self.finish_update();
         let held = self.paused_by_hand();
-        if !self.control_config().any_provider_enabled() && !self.pending() {
+        let idle = !self.control_config().any_provider_enabled() && !self.pending();
+        if idle && !self.updating() {
             self.set_activity(Activity::Watching);
             self.message = if self.lm_missing {
                 "Watching games; no AI app was found to pause".into()
@@ -924,6 +968,10 @@ impl<B: Backend> Engine<B> {
                 "Observing games; AI unchanged"
             }
             .into();
+            return;
+        }
+        if self.stopped_for_update() {
+            self.show_update(now);
             return;
         }
         if !self.config.automation_enabled && !held {
@@ -950,12 +998,20 @@ impl<B: Backend> Engine<B> {
             }
             self.halt_starts();
             let watched = self.watch_holds();
-            if watched.is_err()
+            if idle {
+                // Only programs without a model are left to stop.
+            } else if watched.is_err()
                 || self.provider_work_ready(Intent::Pause, now)
                 || self.engines_paused()
             {
                 let result = watched.and_then(|()| self.pause_guarded(&mut || false));
                 self.attempt(result, now);
+            }
+            if self.updating() && self.starting.is_empty() && (idle || self.engines_paused()) {
+                let result = self.stop_for_update(now);
+                if result.is_err() {
+                    self.attempt(result, now);
+                }
             }
         } else if self.pending() {
             self.starting.clear();
@@ -1040,6 +1096,7 @@ impl<B: Backend> Engine<B> {
         }
         policy.reconcile(scan().as_ref());
         let result = if policy.active() && self.config.mode == "active" && !self.disabled {
+            self.end_update_stop();
             self.manual_pause = false;
             self.restore_checked(
                 &mut || {
@@ -1220,8 +1277,11 @@ impl<B: Backend> Engine<B> {
         self.message = self.paused_message();
     }
     pub fn restore(&mut self, cancelled: &mut dyn FnMut() -> bool) -> Result<()> {
+        self.end_update_stop();
         self.retry_providers();
-        self.restore_checked(cancelled, false)
+        let result = self.restore_checked(cancelled, false);
+        self.finish_update();
+        result
     }
     fn restore_checked(
         &mut self,

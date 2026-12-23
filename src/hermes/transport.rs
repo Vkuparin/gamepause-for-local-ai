@@ -55,6 +55,8 @@ pub struct Local {
     id: String,
     excluded: Vec<String>,
     routes: BTreeSet<String>,
+    /// The user stopped AI for updates: program files may differ, models not.
+    updated: bool,
 }
 fn read(path: &Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -104,6 +106,7 @@ impl Local {
             pins: BTreeMap::new(),
             excluded: vec![],
             routes: BTreeSet::new(),
+            updated: false,
             claims: Default::default(),
             agent: ureq::AgentBuilder::new()
                 .try_proxy_from_env(false)
@@ -111,6 +114,16 @@ impl Local {
                 .timeout(READ)
                 .build(),
         })
+    }
+    pub fn accept_updates(&mut self, accept: bool) {
+        self.updated = accept;
+    }
+    pub fn release_files(&mut self) {
+        self.pins.clear();
+    }
+    /// The running engine is the captured one, or was updated on purpose.
+    fn same_engine(&mut self, original: &Original, executable: &str) -> Result<bool> {
+        Ok(self.updated || original.engine.as_ref() == Some(&self.identity(executable)?))
     }
     pub fn exclude_apps(&mut self, paths: Vec<String>) {
         self.excluded = paths;
@@ -372,10 +385,12 @@ impl Local {
         })
     }
     fn content(&mut self, original: &Original) -> Result<()> {
+        let updated = self.updated;
         for file in original
             .engine
             .iter()
             .chain(original.gateway.iter().map(|g| &g.image))
+            .filter(|_| !updated)
             .chain(original.models.iter().flat_map(|m| &m.files))
         {
             if self.identity(&file.path)?.sha256 != file.sha256 {
@@ -861,7 +876,7 @@ impl Backend for Local {
         let (router, _) = self
             .live_router()?
             .context("Hermes runtime did not start")?;
-        if original.engine.as_ref() != Some(&self.identity(&router.executable)?) {
+        if !self.same_engine(original, &router.executable)? {
             bail!("Hermes restarted with a different engine; recovery retained");
         }
         Ok(())
@@ -913,7 +928,7 @@ impl Backend for Local {
         let (router, _) = self
             .live_router()?
             .context("Hermes restored runtime is unavailable")?;
-        if original.engine.as_ref() != Some(&self.identity(&router.executable)?) {
+        if !self.same_engine(original, &router.executable)? {
             bail!("Hermes original engine is not restored");
         }
         let rows = self.inventory(&router)?;

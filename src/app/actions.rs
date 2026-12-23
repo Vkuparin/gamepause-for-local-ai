@@ -125,7 +125,16 @@ pub(super) fn apply_action_detected(
             engine.gameplay.revoke();
             engine.request_manual_pause();
         }
+        Action::StopForUpdate => {
+            if !detection_ready(state) {
+                bail!("Wait for successful game detection before stopping AI for updates");
+            }
+            engine.request_update_stop()?;
+            engine.remember_games(engine.gameplay.remembered_games())?;
+            engine.gameplay.revoke();
+        }
         Action::Resume => {
+            engine.end_update_stop();
             engine.manual_pause = false;
             engine.release_holds();
         }
@@ -253,6 +262,7 @@ fn manual_restore(
     if !state.lock().map(|s| s.discovery_ready).unwrap_or(false) {
         return Ok(());
     }
+    engine.end_update_stop();
     engine.manual_pause = false;
     engine.release_holds();
     let mut guard = recovery_scanner(&engine.config)?;
@@ -495,6 +505,7 @@ fn apply_tracked(
     let before = engine.config.clone();
     let waiting = match action {
         Action::Pause => Some(Waiting::Pause),
+        Action::StopForUpdate => Some(Waiting::Update),
         Action::Restore
         | Action::ConfirmedRestore { .. }
         | Action::RetryGameplayRestore

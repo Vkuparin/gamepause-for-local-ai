@@ -496,7 +496,35 @@ pub fn descendants(root_pid: u32, root_created_at: u64) -> Result<Vec<Found>> {
     walk_tree(root_pid, root_created_at, true)
 }
 
-fn walk_tree(root_pid: u32, root_created_at: u64, recursive: bool) -> Result<Vec<Found>> {
+/// The living parents of a process, nearest first. A reused process id ends
+/// the chain, and so does a parent that cannot be read.
+pub fn ancestors(process: &Found) -> Result<Vec<Found>> {
+    let edges = parents()?;
+    let mut found: Vec<Found> = Vec::new();
+    let (mut pid, mut birth) = (process.pid, process.created_at);
+    while found.len() < 16 {
+        let Some(&(_, parent)) = edges.iter().find(|(child, _)| *child == pid) else {
+            break;
+        };
+        let Ok(Some((path, created_at))) = inventory_identity(parent) else {
+            break;
+        };
+        if created_at > birth {
+            break;
+        }
+        (pid, birth) = (parent, created_at);
+        found.push(Found {
+            pid,
+            created_at,
+            parent: 0,
+            path,
+        });
+    }
+    Ok(found)
+}
+
+/// Every process id with its parent's.
+fn parents() -> Result<Vec<(u32, u32)>> {
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
         bail!("Could not list running processes");
@@ -513,7 +541,11 @@ fn walk_tree(root_pid: u32, root_created_at: u64, recursive: bool) -> Result<Vec
         more = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
     }
     enumeration_finished(unsafe { GetLastError() })?;
+    Ok(edges)
+}
 
+fn walk_tree(root_pid: u32, root_created_at: u64, recursive: bool) -> Result<Vec<Found>> {
+    let edges = parents()?;
     let mut found = Vec::new();
     let mut visited = std::collections::HashSet::new();
     visited.insert(root_pid);

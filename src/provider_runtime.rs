@@ -461,8 +461,13 @@ pub struct CustomRuntime {
     errors: std::collections::BTreeMap<String, String>,
     active: std::collections::BTreeSet<String>,
     claims: Option<crate::ownership::SharedClaims>,
+    updated: bool,
 }
 impl CustomRuntime {
+    /// The user stopped AI for updates, so a program may have been replaced.
+    pub fn accept_updates(&mut self, accept: bool) {
+        self.updated = accept;
+    }
     pub fn set_claims(&mut self, claims: crate::ownership::SharedClaims) {
         self.claims = Some(claims);
     }
@@ -583,9 +588,11 @@ impl CustomRuntime {
         id: &str,
     ) -> Result<&mut crate::custom_engine::Adapter<crate::custom_engine::WindowsEngineOs>> {
         self.usable(id)?;
-        self.adapters.get_mut(id).ok_or_else(|| {
+        let adapter = self.adapters.get_mut(id).ok_or_else(|| {
             anyhow::anyhow!("Custom engine adapter is not configured; recovery retained")
-        })
+        })?;
+        adapter.accept_updates(self.updated);
+        Ok(adapter)
     }
 }
 fn custom_entry(entry: &Entry<Payload>) -> Result<Entry<crate::custom_engine::Snapshot>> {
@@ -613,8 +620,19 @@ pub struct HermesRuntime {
     adapter: Option<crate::hermes_session::Adapter<crate::hermes::Local>>,
     active: bool,
     error: String,
+    updated: bool,
 }
 impl HermesRuntime {
+    /// The user stopped AI for updates, so the engine may have been replaced.
+    pub fn accept_updates(&mut self, accept: bool) {
+        self.updated = accept;
+    }
+    /// Let go of the engine and model files kept locked during a pause.
+    pub fn release_files(&mut self) {
+        if let Some(adapter) = &mut self.adapter {
+            adapter.backend.release_files();
+        }
+    }
     fn configure(&mut self, config: &Config) {
         let configured = config
             .providers
@@ -657,9 +675,12 @@ impl HermesRuntime {
         if !self.active {
             bail!("{}", self.error);
         }
-        self.adapter
+        let adapter = self
+            .adapter
             .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("Hermes control unavailable: {}", self.error))
+            .ok_or_else(|| anyhow::anyhow!("Hermes control unavailable: {}", self.error))?;
+        adapter.backend.accept_updates(self.updated);
+        Ok(adapter)
     }
 }
 fn hermes_entry(entry: &Entry<Payload>) -> Result<Entry<crate::hermes_session::Snapshot>> {

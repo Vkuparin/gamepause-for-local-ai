@@ -94,6 +94,17 @@ impl Availability {
 }
 
 impl ControlState {
+    /// Detection works and nothing is in progress, whatever is paused already.
+    pub fn can_pause_now(self) -> bool {
+        self.active_mode
+            && self.provider_enabled
+            && self.detection_ready
+            && !matches!(
+                self.activity,
+                Activity::Unknown | Activity::DetectionUnavailable
+            )
+            && !self.activity.busy()
+    }
     pub fn availability(self) -> Availability {
         let blocked = |reason| Availability {
             pause: false,

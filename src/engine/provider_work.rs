@@ -223,6 +223,9 @@ impl<B: Backend> Engine<B> {
         } else {
             Default::default()
         };
+        let accept = self.accepts_updates();
+        self.custom_runtime.accept_updates(accept);
+        self.hermes_runtime.accept_updates(accept);
         let power_guard = &self.power_guard;
         let control = self.control_config();
         let runtime = crate::provider_runtime::Providers::new(

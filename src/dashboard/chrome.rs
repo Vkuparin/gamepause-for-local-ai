@@ -160,6 +160,21 @@ impl Dashboard {
                 }
             }
         });
+        if !s.updating {
+            ui.add_space(6.0);
+            ui.add_enabled_ui(s.update_stop_available(), |ui| {
+                let response = Push::new("Stop AI for updates")
+                    .min(vec2(design::HERO_ACTION.x, 36.0))
+                    .show(ui, p)
+                    .on_hover_text(
+                        "Pauses AI and closes its programs, so that you can update them. \
+                         They stay closed until you choose Resume AI.",
+                    );
+                if response.clicked() {
+                    crate::app::request_update_stop(&self.shared, &self.tx);
+                }
+            });
+        }
     }
     pub(super) fn settings_strip(&mut self, ui: &mut Ui, s: &Shared, p: Palette) {
         p.card()

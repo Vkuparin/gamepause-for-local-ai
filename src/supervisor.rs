@@ -6,7 +6,8 @@
 //! address nobody listens on, no living process of an earlier launch and the
 //! user's own conditions, and anything that cannot be read counts as "do not
 //! start". A process is stopped only when it is part of a tree launched here,
-//! has not answered its API yet and a hold needs the GPU.
+//! has not answered its API yet and a hold needs the GPU, or when the user
+//! stopped AI for updates and the server is paused.
 //!
 //! Runs on the control thread. While no server is opted in it does nothing.
 #[cfg(test)]
@@ -20,7 +21,7 @@ use crate::{
     config::Config,
     custom_engine::{CustomProfile, Launcher, ManagedStart, ProgramToClose},
 };
-use anyhow::Result;
+use anyhow::{Result, anyhow, bail};
 use programs::Closing;
 use record::{Record, Records};
 use serde::{Deserialize, Serialize};
@@ -315,6 +316,40 @@ impl Supervisor {
         pending
     }
 
+    /// The user stopped AI for updates: end a server launched here, whether or
+    /// not it answered. The caller has paused it through its API first. False
+    /// means no launch of ours is running; an error means it still is.
+    pub fn stop_for_update(&mut self, config: &Config, id: &str) -> Result<bool> {
+        if self.folder.is_none() {
+            return Ok(false);
+        }
+        let Some((_, profile)) = config.managed_servers().find(|(other, _)| *other == id) else {
+            return Ok(false);
+        };
+        if self.records.damaged() {
+            bail!("the record of started servers is unreadable");
+        }
+        let mut server = self.servers.remove(id).unwrap_or_default();
+        let result = match self.observe(id, profile, &mut server) {
+            Tree::None => Ok(false),
+            Tree::Unknown => Err(anyhow!("its process could not be checked")),
+            Tree::Starting | Tree::Answered => {
+                server.stopping = true;
+                let known = self.known(id);
+                match self.host.stop(id, &known) {
+                    Ok(alive) if alive.is_empty() => {
+                        self.observe(id, profile, &mut server);
+                        Ok(true)
+                    }
+                    Ok(_) => Err(anyhow!("its process did not exit")),
+                    Err(error) => Err(error),
+                }
+            }
+        };
+        self.servers.insert(id.to_owned(), server);
+        result
+    }
+
     /// Whether a launch may still take the GPU without the API to stop it.
     pub fn in_flight(&self, config: &Config) -> bool {
         self.folder.is_some()
@@ -464,7 +499,7 @@ impl Supervisor {
         let name = &profile.name;
         if std::mem::take(&mut server.stopping) {
             self.log
-                .push(format!("{name}: the start in progress was stopped"));
+                .push(format!("{name}: the server was stopped by GamePause"));
         } else if seen && ran < STABLE_RUN {
             self.log.push(format!(
                 "{name}: the server ended {} s after it was started",
