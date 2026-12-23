@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.11.1 - 2026-12-23
 
 - When a Basalt server cannot load its model after a pause, GamePause now says why if the server tells it, for example how much GPU memory is missing, and where the server's log is. It used to say only that the server reported an error.
 - The Activity page shows a failure once. **Recent events** lists only what changed, without repeating the whole status each time.
