@@ -204,7 +204,7 @@ impl Dashboard {
             crate::app::local_result(&self.shared, Outcome::Failed, a.reason);
         } else if s.coexistence {
             self.action(Action::RetryGameplayRestore, "Resume AI retry");
-        } else if s.active_games.is_empty() {
+        } else if s.pausing_games.is_empty() {
             crate::app::request_core(&self.shared, &self.tx, CoreCommand::Restore);
         } else if let Some(offer) = s.restore_offer.clone() {
             let count = offer.games.len();
@@ -372,7 +372,7 @@ impl Dashboard {
                                             }
                                             if ui
                                                 .button("Never pause")
-                                                .on_hover_text("Ignore this game. Change it later under Ignored.")
+                                                .on_hover_text("Set this game to Off. It then never pauses AI or keeps it paused. Change it later under Ignored.")
                                                 .clicked()
                                             {
                                                 self.save(answer_ask(&s.config, &asking, false), false);

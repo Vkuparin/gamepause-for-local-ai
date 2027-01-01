@@ -298,17 +298,22 @@ pub fn main(console: bool) -> Result<()> {
         }
         let guard_games = recovery_games(&engine, &games);
         let mut scanner = recovery_scanner(&config)?;
-        if scan_evidence(&mut scanner, &config, &guard_games)
-            .is_none_or(|evidence| evidence.gaming())
-        {
+        // The round-trip test wants no game at all; a restore waits only for
+        // the games that pause AI.
+        let in_the_way = |evidence: GameEvidence| {
+            if args.verify {
+                evidence.gaming()
+            } else {
+                evidence.pausing()
+            }
+        };
+        if scan_evidence(&mut scanner, &config, &guard_games).is_none_or(in_the_way) {
             bail!(
                 "Close detected games and resolve unknown detection before restoring or verifying AI"
             );
         }
-        let mut cancelled = || {
-            scan_evidence(&mut scanner, &config, &guard_games)
-                .is_none_or(|evidence| evidence.gaming())
-        };
+        let mut cancelled =
+            || scan_evidence(&mut scanner, &config, &guard_games).is_none_or(in_the_way);
         if args.verify {
             let report = engine.verify_round_trip(&mut cancelled);
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -349,6 +354,7 @@ pub fn main(console: bool) -> Result<()> {
         config: config.clone(),
         games: vec![],
         active_games: vec![],
+        pausing_games: vec![],
         running_apps: vec![],
         discovery_errors: Default::default(),
         settings_error: String::new(),
@@ -1001,9 +1007,10 @@ fn run(
             let new_candidate = frame.candidate != last_candidate;
             last_candidate = frame.candidate;
             force_requested |= new_candidate;
+            let pausing = frame.pausing().to_vec();
             let all_active = frame.all;
             let active = frame.active;
-            let gaming = !active.is_empty() || (engine.pending() && !all_active.is_empty());
+            let gaming = !pausing.is_empty();
             let mut evidence = frame.evidence;
             if !inventory_pending && (force_requested || now >= next_inventory) {
                 generation = generation
@@ -1109,15 +1116,7 @@ fn run(
                 );
             }
             engine.read_server_activity();
-            engine.publish_holds(if gaming {
-                detection::game_names(if active.is_empty() {
-                    &all_active
-                } else {
-                    &active
-                })
-            } else {
-                vec![]
-            });
+            engine.publish_holds(detection::game_names(&pausing));
             for event in engine.take_events() {
                 log(&folder, &event);
             }

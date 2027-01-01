@@ -131,7 +131,7 @@ impl Dashboard {
         } else if resume {
             (
                 crate::restore_dialog::resume_label(
-                    !s.active_games.is_empty(),
+                    !s.pausing_games.is_empty(),
                     s.coexistence,
                     s.pending,
                 ),

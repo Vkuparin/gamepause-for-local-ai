@@ -105,7 +105,10 @@ pub struct Shared {
     pub active_mode: bool,
     pub config: Config,
     pub games: Vec<Game>,
+    /// Every recognized game that runs, whatever its rule.
     pub active_games: Vec<ActiveGame>,
+    /// The running games that keep AI paused: not Off, ignored or unanswered.
+    pub pausing_games: Vec<ActiveGame>,
     pub running_apps: Vec<RunningApp>,
     pub discovery_errors: std::collections::BTreeMap<String, String>,
     pub settings_error: String,
@@ -266,6 +269,16 @@ impl Shared {
             .iter()
             .any(|report| report.id == id && report.pending)
     }
+    /// Running games that are set to Off or ignored. They never affect AI.
+    pub fn off_games(&self) -> impl Iterator<Item = &ActiveGame> {
+        self.active_games.iter().filter(|game| {
+            !self.config.asks(&game.path)
+                && !self
+                    .pausing_games
+                    .iter()
+                    .any(|other| other.pid == game.pid && other.created_at == game.created_at)
+        })
+    }
     pub fn controls(&self) -> ControlState {
         ControlState {
             activity: if self.verifying {
@@ -279,7 +292,7 @@ impl Shared {
                 && self.detection_ok
                 && !self.disabled
                 && self.discovery_errors.is_empty(),
-            gaming: !self.active_games.is_empty(),
+            gaming: !self.pausing_games.is_empty(),
             pending: self.pending,
             manual_hold: self.manual_pause,
             gameplay_restore: self.restore_offer.is_some() || self.coexistence,

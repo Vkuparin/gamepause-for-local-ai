@@ -143,7 +143,7 @@ pub(super) fn apply_action_detected(
             if !detection_ready(state)
                 || state
                     .lock()
-                    .map(|s| !s.active_games.is_empty() || s.commands.settings_pending)
+                    .map(|s| !s.pausing_games.is_empty() || s.commands.settings_pending)
                     .unwrap_or(true)
             {
                 bail!(
@@ -270,7 +270,7 @@ fn manual_restore(
     let config = engine.config.clone();
     let result = engine.restore(&mut || {
         action_evidence(detection, &mut guard, &config, &guard_games, true)
-            .is_none_or(|evidence| evidence.gaming())
+            .is_none_or(|evidence| evidence.pausing())
     });
     engine.restore_failed = true;
     engine.attempt(result, now);
@@ -668,7 +668,7 @@ fn core_allowed(
         active_mode: engine.config.mode == "active",
         provider_enabled: engine.config.any_provider_enabled(),
         detection_ready: ready && !engine.disabled && current.is_some(),
-        gaming: current.as_ref().is_some_and(GameEvidence::gaming),
+        gaming: current.as_ref().is_some_and(GameEvidence::pausing),
         pending: engine.pending(),
         manual_hold: engine.paused_by_hand(),
         gameplay_restore: false,

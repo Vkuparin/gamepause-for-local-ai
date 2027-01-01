@@ -43,7 +43,7 @@ Open **Running apps**, select the actual game, and choose **Add selected as game
 
 ## A helper is treated as a game
 
-Select its game entry and click **Ignore selected**. Advanced exclusions also support executable names/globs and directories. Keep custom roots narrow. Built-in exclusions cover common launcher, installer, crash reporting, and anti-cheat helpers; unusual helpers need explicit exclusions.
+Select its game entry and click **Ignore**. If it had already paused AI, AI returns after the restore delay. Advanced exclusions also support executable names/globs and directories. Keep custom roots narrow. Built-in exclusions cover common launcher, installer, crash reporting, and anti-cheat helpers; unusual helpers need explicit exclusions.
 
 ## AI does not pause
 
@@ -59,7 +59,7 @@ If GamePause says that its record of stopped programs is unreadable, start the p
 
 ## AI does not restore
 
-Wait until every recognized game process exits, then allow the configured 30-second delay and model load time. Manual pause can hold a session open. Check `last_error` in `status.json` and the log. Reopen LM Studio if you closed it.
+Wait until every game that pauses AI has exited, or set it to Off, then allow the configured 30-second delay and model load time. Manual pause can hold a session open. Check `last_error` in `status.json` and the log. Reopen LM Studio if you closed it.
 
 Recovery checks exact model selection, identifiers, TTL policy, raw load fields, and native configuration. A mismatch preserves `state.json`; it does not silently accept different settings. Missing model files, changed settings, or a conflicting instance with the same identifier need resolution. Restore manually in LM Studio if necessary, comparing the saved journal. Do not delete the journal just to dismiss an error.
 

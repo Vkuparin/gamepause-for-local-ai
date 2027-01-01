@@ -59,6 +59,7 @@ fn fixture() -> Shared {
     active.executable = format!(r"{}\game.exe", active.path);
     active.launcher = "Steam".into();
     s.active_games.push(active.clone());
+    s.pausing_games.push(active.clone());
     s.restore_offer = Some(crate::gameplay::RestoreOffer {
         id: 42,
         games: vec![active],
@@ -590,6 +591,7 @@ fn a_failure_is_shown_once_on_the_activity_page() {
 fn failed_release() -> Shared {
     let mut s = fixture();
     s.active_games.clear();
+    s.pausing_games.clear();
     s.restore_offer = None;
     s.activity = Activity::PartialFailure;
     let mut server = sample_api_hold("basalt-1");
@@ -926,6 +928,7 @@ fn ui_design_review_snapshots() {
                     s.activity = Activity::Watching;
                     s.pending = false;
                     s.active_games.clear();
+                    s.pausing_games.clear();
                     s.restore_offer = None;
                     s.provider_statuses[0].state = State::Restored;
                     s.provider_statuses[0].pending = false;
@@ -979,6 +982,7 @@ fn ui_design_review_snapshots() {
                 }
                 22 => {
                     s.active_games.clear();
+                    s.pausing_games.clear();
                     s.restore_offer = None;
                     s.activity = Activity::ManualHold;
                     s.external_holds = Some("My renderer".into());
@@ -999,6 +1003,7 @@ fn ui_design_review_snapshots() {
                 24 => {
                     s.config.advanced_settings_visible = true;
                     s.active_games.clear();
+                    s.pausing_games.clear();
                     s.activity = Activity::Watching;
                     s.pending = false;
                     self.d.settings_page = SettingsPage::Basalt;
@@ -1595,6 +1600,7 @@ fn a_managed_server_shows_its_state_and_settings() {
     let mut s = fixture();
     s.config.advanced_settings_visible = true;
     s.active_games.clear();
+    s.pausing_games.clear();
     s.activity = Activity::Watching;
     s.provider_statuses.clear();
     s.discovery_ready = true;

@@ -117,14 +117,14 @@ pub fn status(s: &Shared) -> Status {
     };
     let reliable =
         s.discovery_ready && s.detection_ok && !s.disabled && s.discovery_errors.is_empty();
-    let game = s.active_games.first().filter(|_| reliable).map(|first| {
-        if s.active_games.len() == 1 {
+    let game = s.pausing_games.first().filter(|_| reliable).map(|first| {
+        if s.pausing_games.len() == 1 {
             format!("{} is running", first.game)
         } else {
             format!(
                 "{} and {} more are running",
                 first.game,
-                s.active_games.len() - 1
+                s.pausing_games.len() - 1
             )
         }
     });
@@ -138,6 +138,11 @@ pub fn status(s: &Shared) -> Status {
         let short: String = rest.by_ref().take(48).collect();
         let more = if rest.next().is_some() { "..." } else { "" };
         Some(format!("Paused for {short}{more}"))
+    });
+    // A game that is set to Off is named too, so that it is clear it was seen.
+    let game = game.or_else(|| {
+        let off = s.off_games().next().filter(|_| reliable)?;
+        Some(format!("{} is running (auto pause off)", off.game))
     });
     Status {
         title,
@@ -230,9 +235,15 @@ fn summarize_with(shared: &Shared, countdown: bool) -> Summary {
         "Games: detection is not ready. Last seen, not confirmed current:".into()
     };
     for game in &shared.active_games {
+        let off = shared
+            .off_games()
+            .any(|other| other.pid == game.pid && other.created_at == game.created_at);
         games.push_str(&format!(
-            "\r\n{} ({}, PID {})",
-            game.game, game.launcher, game.pid
+            "\r\n{} ({}, PID {}){}",
+            game.game,
+            game.launcher,
+            game.pid,
+            if off { ", auto pause off" } else { "" }
         ));
     }
     let activity = if shared.verifying {
@@ -276,7 +287,7 @@ fn summarize_with(shared: &Shared, countdown: bool) -> Summary {
         if shared.pending {
             "Retry resume uses the current gameplay approval. Pause AI ends approval."
         } else {
-            "Pause AI ends approval. A new nonignored game, approved game exit or restart ends it too."
+            "Pause AI ends approval. A new game that pauses AI, approved game exit or restart ends it too."
         }
     } else if shared.manual_pause {
         if availability.resume {
@@ -285,10 +296,10 @@ fn summarize_with(shared: &Shared, countdown: bool) -> Summary {
             "Close the recognized games to release the manual hold, or confirm Resume during gameplay."
         }
     } else if availability.restore {
-        if !shared.active_games.is_empty() {
+        if !shared.pausing_games.is_empty() {
             "Resume AI opens a Cancel-default gameplay warning. Otherwise wait for games to exit."
         } else {
-            "Resume AI tries again right away, unless a game is running."
+            "Resume AI tries again right away, unless a game that pauses AI is running."
         }
     } else if activity == Activity::WaitingForInference {
         "Wait for current inference to finish; GamePause retries automatically."
@@ -535,6 +546,37 @@ mod tests {
         );
     }
     #[test]
+    fn an_off_game_is_named_as_off_and_leaves_resume_unconfirmed() {
+        let mut shared = Shared {
+            active_mode: true,
+            discovery_ready: true,
+            detection_ok: true,
+            pending: true,
+            activity: Activity::Countdown,
+            active_games: vec![game(42, 1)],
+            ..Default::default()
+        };
+        assert_eq!(
+            status(&shared).game.as_deref(),
+            Some("Fixture game 42 is running (auto pause off)")
+        );
+        assert!(summarize(&shared).games.ends_with("auto pause off"));
+        assert!(shared.controls().availability().restore);
+        // A game that pauses AI is the one to name.
+        shared.active_games.push(game(7, 2));
+        shared.pausing_games.push(game(7, 2));
+        assert_eq!(
+            status(&shared).game.as_deref(),
+            Some("Fixture game 7 is running")
+        );
+        assert!(!shared.controls().availability().restore);
+        // An unanswered Ask game is not Off.
+        shared.active_games.truncate(1);
+        shared.pausing_games.clear();
+        shared.config.ask_games.push(game(42, 1).path);
+        assert!(status(&shared).game.is_none());
+    }
+    #[test]
     fn completion_claims_follow_activity_not_a_pending_journal() {
         let mut shared = Shared {
             active_mode: true,
@@ -601,6 +643,7 @@ mod tests {
             discovery_ready: true,
             detection_ok: true,
             active_games: vec![game(42, 1)],
+            pausing_games: vec![game(42, 1)],
             ..Default::default()
         };
         for activity in [

@@ -35,7 +35,7 @@ pub fn request(_parent: HWND, state: &SharedState, tx: &Sender<Action>, folder: 
         crate::app::request_action(state, tx, Action::RetryGameplayRestore, "Resume AI retry");
         return;
     }
-    if snapshot.active_games.is_empty() {
+    if snapshot.pausing_games.is_empty() {
         crate::app::request_core(state, tx, CoreCommand::Restore);
         return;
     }

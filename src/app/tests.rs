@@ -153,7 +153,15 @@ fn background_detection_publishes_during_control_and_rejects_old_settings() {
     };
     state.lock().unwrap().activity = Activity::Restoring;
     publish_detection(&state, &Ok(frame.clone()));
-    assert_eq!(state.lock().unwrap().active_games, vec![game]);
+    assert_eq!(state.lock().unwrap().active_games, vec![game.clone()]);
+    assert_eq!(state.lock().unwrap().pausing_games, vec![game]);
+    // The same game set to Off is still seen, but keeps nothing paused.
+    let mut off = frame.clone();
+    off.active.clear();
+    off.evidence.as_mut().unwrap().triggers.clear();
+    publish_detection(&state, &Ok(off));
+    assert_eq!(state.lock().unwrap().active_games.len(), 1);
+    assert!(!state.lock().unwrap().controls().gaming);
     assert_eq!(state.lock().unwrap().activity, Activity::Restoring);
     assert!(state.lock().unwrap().detection_ok);
     state.lock().unwrap().power.notify(18);

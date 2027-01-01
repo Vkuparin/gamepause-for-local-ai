@@ -8,7 +8,10 @@ use anyhow::{Result, bail};
 
 #[derive(Clone, Debug)]
 pub struct GameEvidence {
+    /// Every recognized game that runs, whatever its rule.
     pub all: Vec<ActiveGame>,
+    /// The games that may start a pause and keep it: not Off, not ignored, and
+    /// not an Ask game without an answer.
     pub triggers: Vec<ActiveGame>,
 }
 
@@ -41,8 +44,13 @@ impl GameEvidence {
                 .iter()
                 .all(|game| self.all.iter().any(|other| same(game, other)))
     }
+    /// Any recognized game runs. Only the round-trip tests are this strict.
     pub fn gaming(&self) -> bool {
         !self.all.is_empty()
+    }
+    /// A game runs that keeps AI paused.
+    pub fn pausing(&self) -> bool {
+        !self.triggers.is_empty()
     }
 }
 
@@ -121,6 +129,22 @@ mod tests {
             policy.active(),
             "an ignored new game does not expand approved authority"
         );
+    }
+    #[test]
+    fn an_off_game_is_not_part_of_the_offer_and_its_exit_changes_nothing() {
+        let mut both = evidence(vec![game(42, 10), game(7, 2)]);
+        both.triggers.truncate(1);
+        let mut policy = GameplayControl::default();
+        policy.refresh_offer(Some(&both), true);
+        let offer = policy.offer().unwrap();
+        assert_eq!(offer.games, vec![game(42, 10)]);
+        policy.confirm(offer.id, &both).unwrap();
+        policy.reconcile(Some(&evidence(vec![game(42, 10)])));
+        assert!(policy.active());
+        both.triggers.clear();
+        let mut policy = GameplayControl::default();
+        policy.refresh_offer(Some(&both), true);
+        assert!(policy.offer().is_none(), "nothing to confirm");
     }
     #[test]
     fn missing_identity_duplicate_process_or_unknown_detection_never_offers_restore() {
@@ -235,7 +259,7 @@ impl GameplayControl {
         if self
             .offer
             .as_ref()
-            .is_some_and(|offer| !exact(&offer.games, &evidence.all))
+            .is_some_and(|offer| !exact(&offer.games, &evidence.triggers))
         {
             self.offer = None;
         }
@@ -243,7 +267,7 @@ impl GameplayControl {
     pub fn refresh_offer(&mut self, evidence: Option<&GameEvidence>, eligible: bool) {
         self.reconcile(evidence);
         let Some(evidence) =
-            evidence.filter(|e| eligible && e.reliable() && e.gaming() && !self.active())
+            evidence.filter(|e| eligible && e.reliable() && e.pausing() && !self.active())
         else {
             self.offer = None;
             return;
@@ -255,7 +279,7 @@ impl GameplayControl {
                 .expect("restore offer ID exhausted");
             self.offer = Some(RestoreOffer {
                 id: self.next_id,
-                games: evidence.all.clone(),
+                games: evidence.triggers.clone(),
             });
         }
     }
@@ -264,7 +288,7 @@ impl GameplayControl {
             bail!("Restore confirmation expired; open Restore again for the current games");
         }
         let offer = self.offer.take().unwrap();
-        if self.active() || !evidence.reliable() || !exact(&offer.games, &evidence.all) {
+        if self.active() || !evidence.reliable() || !exact(&offer.games, &evidence.triggers) {
             bail!("Running games changed or detection is unknown; Restore confirmation refused");
         }
         self.approved = Some(offer.games.clone());

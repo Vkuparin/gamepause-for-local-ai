@@ -216,7 +216,7 @@ fn command_items(state: &crate::app::Shared) -> Vec<(usize, String, u32)> {
         (
             Command::Resume as usize,
             crate::restore_dialog::resume_label(
-                !state.active_games.is_empty(),
+                !state.pausing_games.is_empty(),
                 state.coexistence,
                 state.pending,
             )

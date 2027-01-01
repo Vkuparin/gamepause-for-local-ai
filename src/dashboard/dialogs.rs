@@ -51,7 +51,7 @@ pub(super) fn confirmed_lm_replacement(
 ) -> Result<Action, String> {
     if s.lm_loadout_offer.as_ref() != Some(offer)
         || !s.controls().availability().restore
-        || !s.active_games.is_empty()
+        || !s.pausing_games.is_empty()
         || s.commands.settings_pending
     {
         return Err(
@@ -102,13 +102,13 @@ impl Dashboard {
                 Modal::Remove(row)=> {ui.label(&row.name);ui.add(Label::new(&row.path).wrap());ui.label("Removes only this custom registration. Pending recovery keeps its original game checks.");},
                 Modal::Resume(offer,checked)=> {
                     ui.colored_label(p.accent,"Resuming AI may consume GPU memory and affect game performance.");
-                    ui.label("This approval ends when a listed game exits/restarts, another nonignored game starts, you pause AI, or GamePause restarts.");
+                    ui.label("This approval ends when a listed game exits/restarts, another game that pauses AI starts, you pause AI, or GamePause restarts.");
                     ui.add_space(8.0);
                     ScrollArea::vertical().max_height(220.0).show(ui,|ui| {
                         for (game,ignore) in offer.games.iter().zip(checked.iter_mut()) {
                             ui.strong(format!("{} (PID {})",game.game,game.pid));
                             ui.add(Label::new(RichText::new(&game.executable).small().color(p.muted)).wrap());
-                            ui.styled_checkbox(ignore,"Also ignore this executable for future pauses");ui.separator();
+                            ui.styled_checkbox(ignore,"Ignore this game from now on: it never pauses AI");ui.separator();
                         }
                     });
                     ui.colored_label(p.muted,"Ignore selections are optional. Resume works without selecting any games.");

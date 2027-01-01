@@ -1330,7 +1330,7 @@ fn observation_and_unknown_readiness_refuse_confirmation_without_saving() {
     }
 }
 #[test]
-fn ignore_without_confirmation_does_not_restore_or_drop_remembered_games() {
+fn ignoring_a_running_game_restores_after_the_delay_and_keeps_it_remembered_until_then() {
     use crate::gameplay::fixtures::{evidence, game};
     let mut current = evidence(vec![game(42, 10)]);
     let mut e = engine(Fake::new());
@@ -1347,9 +1347,52 @@ fn ignore_without_confirmation_does_not_restore_or_drop_remembered_games() {
     e.step_games(Some(current.clone()), 1., &mut || Some(current.clone()));
     assert!(e.backend.current.is_empty());
     assert!(!e.gameplay.active());
-    e.restore(&mut || current.gaming()).unwrap();
-    assert!(e.state.is_some());
+    assert_eq!(e.activity, Activity::Countdown);
     assert_eq!(e.state.as_ref().unwrap().games[0].path, remembered);
+    let later = 1. + e.config.restore_delay_seconds;
+    e.step_games(Some(current.clone()), later, &mut || Some(current.clone()));
+    assert_eq!(e.backend.current.len(), 2, "{}", e.message);
+    assert!(!e.pending());
+    // It still runs, and does not start a new pause either.
+    e.step_games(Some(current.clone()), later + 1., &mut || {
+        Some(current.clone())
+    });
+    assert_eq!(e.backend.current.len(), 2);
+}
+#[test]
+fn an_off_game_never_takes_over_a_pause_that_something_else_started() {
+    use crate::gameplay::fixtures::{evidence, game};
+    let mut off = evidence(vec![game(42, 10)]);
+    off.triggers.clear();
+    let mut e = engine(Fake::new());
+    e.manual_pause = true;
+    e.step_games(Some(off.clone()), 0., &mut || Some(off.clone()));
+    assert!(e.backend.current.is_empty());
+    e.manual_pause = false;
+    e.step_games(Some(off.clone()), 1., &mut || Some(off.clone()));
+    assert_eq!(e.activity, Activity::Countdown);
+    let later = 1. + e.config.restore_delay_seconds;
+    e.step_games(Some(off.clone()), later, &mut || Some(off.clone()));
+    assert_eq!(e.backend.current.len(), 2, "{}", e.message);
+}
+#[test]
+fn a_game_that_pauses_ai_keeps_it_paused_beside_an_off_game() {
+    use crate::gameplay::fixtures::{evidence, game};
+    let mut both = evidence(vec![game(42, 10), game(7, 2)]);
+    both.triggers.truncate(1);
+    let mut off = both.clone();
+    off.triggers.clear();
+    let mut e = engine(Fake::new());
+    for now in [0., 100., 1000.] {
+        e.step_games(Some(both.clone()), now, &mut || Some(both.clone()));
+        assert!(e.backend.current.is_empty());
+    }
+    e.step_games(Some(off.clone()), 1001., &mut || Some(off.clone()));
+    // The other game comes back just before the restore.
+    let later = 1001. + e.config.restore_delay_seconds;
+    e.step_games(Some(off.clone()), later, &mut || Some(both.clone()));
+    assert!(e.backend.current.is_empty());
+    assert!(e.pending());
 }
 fn controls(e: &Engine<Fake>, gaming: bool) -> crate::control::Availability {
     crate::control::ControlState {

@@ -8,10 +8,10 @@ The complete starting configuration is [config.example.json](../config.example.j
 | `mode` | `active` | Advanced diagnostic mode; ordinary users use the automatic-pausing switch |
 | `automation_enabled` | `true` | Automatically pause for games; existing recovery still completes when off |
 | `settings_version` | `5` | Configuration format/migration marker; do not edit |
-| `ignored_games` | `[]` | Installation/executable paths disabled through the dashboard |
+| `ignored_games` | `[]` | Games set to Off or ignored in the dashboard (installation/executable paths); they never pause AI or keep it paused |
 | `poll_seconds` | `2` | Process check interval, minimum 0.5 seconds |
 | `discovery_seconds` | `30` | Local inventory refresh, minimum 10 seconds |
-| `restore_delay_seconds` | `30` | Grace period after the last detected game exits; 0 disables delay |
+| `restore_delay_seconds` | `30` | Grace period after the last game that pauses AI exits or is set to Off; 0 disables delay |
 | `retry_seconds` | `30` | Independent provider retry backoff, minimum 5 seconds |
 | `ask_games` | `[]` | Game paths that do not pause AI on their own; GamePause asks instead |
 | `pause_hotkey` | `""` | System-wide Pause AI / Resume AI shortcut such as `Ctrl+Alt+P`; needs Ctrl, Alt or Win plus one letter, digit, F1-F24 or a named key (Pause, Space, Home, End, Insert, Delete, PageUp, PageDown). Empty registers nothing |

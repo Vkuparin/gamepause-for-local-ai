@@ -34,6 +34,18 @@ fn ui_input_arrow(response: &Response) -> bool {
         .ctx
         .input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))
 }
+/// What Off and Ignored mean; they are the same rule.
+const OFF_HINT: &str = "Off: never pauses AI or keeps it paused";
+/// What a game's auto pause rule does, for its checkbox.
+fn rule_hint(row: &Row) -> &'static str {
+    if row.ignored {
+        "Off: this game never pauses AI and never keeps it paused, even while it runs."
+    } else if row.ask {
+        "Ask: GamePause asks each time this game starts. AI keeps running until you answer."
+    } else {
+        "On: AI pauses while this game runs."
+    }
+}
 impl Dashboard {
     pub(super) fn games(&mut self, ui: &mut Ui, s: &Shared, p: Palette) {
         const HEADER: f32 = 36.0;
@@ -297,6 +309,7 @@ impl Dashboard {
                                                     },
                                                 ),
                                             )
+                                            .on_hover_text(rule_hint(entry))
                                             .changed()
                                         {
                                             toggled = Some((entry.path.clone(), on));
@@ -395,7 +408,7 @@ impl Dashboard {
                                 "No games found yet. Add a game, or refresh the list in Advanced."
                             }
                             Page::Running => "No relevant applications are running right now.",
-                            _ => "Nothing is ignored. Games you ignore appear here.",
+                            _ => "Nothing is ignored. Games you turn Off or ignore appear here. They never pause AI.",
                         }
                     },
                 );
@@ -464,8 +477,8 @@ impl Dashboard {
                             ui.colored_label(
                                 p.muted,
                                 match row.platform.as_str() {
+                                    _ if row.ignored => OFF_HINT.into(),
                                     "Custom" => "Added by you".into(),
-                                    "Custom exclusion" => "Ignored by you".into(),
                                     "Unrecognized" => "Not a recognized game".into(),
                                     platform => format!("Recognized from {platform}"),
                                 },
@@ -495,11 +508,20 @@ impl Dashboard {
                 } else {
                     ("Ignore", Icon::Ignore)
                 };
-                if Push::new(label)
+                let button = Push::new(label)
                     .icon(icon)
                     .min(vec2(150.0, 44.0))
-                    .show(ui, p)
-                    .clicked()
+                    .show(ui, p);
+                let button = if self.page == Page::Running {
+                    button
+                } else if row.ignored {
+                    button.on_hover_text("Turn auto pause back on for this game.")
+                } else {
+                    button.on_hover_text(
+                        "The same as turning auto pause Off. The game then never pauses AI or keeps it paused.",
+                    )
+                };
+                if button.clicked()
                 {
                     if self.page == Page::Running {
                         self.modal = Some(Modal::Add {
@@ -530,7 +552,10 @@ impl Dashboard {
                         self.save(c, false);
                         ui.close();
                     }
-                    if self.page == Page::Running && ui.button("Ignore executable").clicked() {
+                    if self.page == Page::Running && ui
+                            .button("Ignore executable")
+                            .on_hover_text("This program then never pauses AI or keeps it paused.")
+                            .clicked() {
                         let mut c = s.config.clone();
                         exclude_executable(&mut c, &row.path);
                         self.save(c, false);

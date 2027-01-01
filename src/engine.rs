@@ -1176,9 +1176,8 @@ impl<B: Backend> Engine<B> {
                 self.attempt(result, now);
             }
         } else {
-            let gaming = !evidence.triggers.is_empty() || (self.pending() && evidence.gaming());
-            self.step(gaming, now, &mut || {
-                scan().is_none_or(|e| !e.reliable() || e.gaming())
+            self.step(evidence.pausing(), now, &mut || {
+                scan().is_none_or(|e| !e.reliable() || e.pausing())
             });
         }
     }

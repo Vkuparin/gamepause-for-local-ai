@@ -2,7 +2,7 @@
 
 Other programs on the same PC can ask GamePause whether it manages the local inference engines, whether they are paused, and can keep them paused while they need the GPU. An image or video renderer is a typical user.
 
-A program's pause is called a hold. Holds, running games and your own **Pause AI** are handled together: AI returns only when none of them is left, after the usual restore delay. A program can ask to [skip that delay](#restoring-without-the-delay).
+A program's pause is called a hold. Holds, running games (except those set to Off or ignored) and your own **Pause AI** are handled together: AI returns only when none of them is left, after the usual restore delay. A program can ask to [skip that delay](#restoring-without-the-delay).
 
 - A program can release only its own hold. It cannot end a pause caused by a game, by you or by another program, and it cannot force AI to resume.
 - **Resume AI** in GamePause ends every program's hold. You stay in charge.
@@ -85,7 +85,7 @@ Every successful answer has `"ok": true` and a `status` object:
 | `managing` | GamePause is in control of at least one enabled engine |
 | `paused` | Every managed engine is verified unloaded, stopped or not running. Wait for this before using the GPU |
 | `state` | `running`, `pausing`, `draining`, `paused`, `resuming`, `recovering`, `attention`, `testing`, `unavailable`, `starting` or `not_managing` |
-| `holds` | `game`, `games` with the names of the running games, `manual`, and `external` with each hold's `id`, `name`, `reason`, `pid` and `expires_in_seconds` |
+| `holds` | `game`, `games` with the names of the running games that pause AI, `manual`, and `external` with each hold's `id`, `name`, `reason`, `pid` and `expires_in_seconds` |
 | `engines` | Enabled providers with `id`, `kind`, `name`, `endpoint` if they have one, `state`, [`paused_verified`](#one-engine), [`activity`](#how-busy-an-engine-is) and, for a server that GamePause starts, [`server`](#a-server-that-gamepause-starts) |
 | `mode`, `interface_version`, `gamepause_version` | As named; the interface version is 1 |
 

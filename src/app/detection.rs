@@ -92,6 +92,15 @@ pub(super) struct DetectionFrame {
     pub(super) basalt_listening: BTreeSet<String>,
     pub(super) running_apps: Vec<RunningApp>,
 }
+impl DetectionFrame {
+    /// The running games that keep AI paused. Without evidence this is the last
+    /// known set, for display only; control then waits for detection.
+    pub(super) fn pausing(&self) -> &[ActiveGame] {
+        self.evidence
+            .as_ref()
+            .map_or(&self.active, |evidence| &evidence.triggers)
+    }
+}
 /// Which enabled API-held servers have a listener on their address. Windows'
 /// own table answers that; the servers are not contacted.
 fn listening(config: &Config) -> BTreeSet<String> {
@@ -247,6 +256,7 @@ pub(super) fn publish_detection(
             {
                 shared.detection_ok = frame.evidence.is_some();
                 shared.active_games = frame.all.clone();
+                shared.pausing_games = frame.pausing().to_vec();
                 shared.running_apps = frame.running_apps.clone();
                 shared.lm_running = frame.lm_running;
                 shared.ollama_running = frame.ollama_running;
@@ -256,9 +266,9 @@ pub(super) fn publish_detection(
                     shared.restore_offer = None;
                     shared.coexistence = false;
                 } else if shared.restore_offer.as_ref().is_some_and(|offer| {
-                    offer.games.len() != frame.all.len()
+                    offer.games.len() != frame.pausing().len()
                         || offer.games.iter().any(|game| {
-                            !frame.all.iter().any(|current| {
+                            !frame.pausing().iter().any(|current| {
                                 current.pid == game.pid
                                     && current.created_at == game.created_at
                                     && crate::discovery::same_path(
