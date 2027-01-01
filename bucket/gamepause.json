@@ -1,5 +1,5 @@
 {
-    "version": "2.11.1",
+    "version": "2.11.2",
     "description": "Pauses LM Studio, Ollama, Hermes and other local AI servers while you game, and restores them afterward.",
     "homepage": "https://github.com/Vkuparin/gamepause-for-local-ai",
     "license": "MIT",
@@ -9,8 +9,8 @@
     ],
     "architecture": {
         "64bit": {
-            "url": "https://github.com/Vkuparin/gamepause-for-local-ai/releases/download/v2.11.1/GamePause-2.11.1-windows-x64.zip",
-            "hash": "fca4871aad69f6aa83b9ecf6e3933fa6dcc11380eb96013f14644e28e8014150"
+            "url": "https://github.com/Vkuparin/gamepause-for-local-ai/releases/download/v2.11.2/GamePause-2.11.2-windows-x64.zip",
+            "hash": "09c7c8b1b0c5bc22b53dd76d43d63ac7f4847270ebe6c126923fd8b5fa051439"
         }
     },
     "extract_dir": "GamePause",
