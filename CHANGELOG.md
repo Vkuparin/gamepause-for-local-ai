@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.11.2 - 2027-01-01
+
+- **Off** and **Ignored** games no longer keep AI paused. They never started a pause, but one that was already there, for example for another program, a manual pause or the same game before you turned it Off, lasted until the game closed. Now AI returns after the usual restore delay while such a game runs, and the model then shares GPU memory with it. An **Ask** game without an answer is treated the same way.
+- **Resume AI** asks for confirmation only when a game that pauses AI is running. Test round-trip still needs every recognized game closed.
+- The dashboard says what On, Off and Ask do, and shows a running game that is set to Off as **auto pause off**.
+
+Covered by automated tests, not yet tried with a real game.
+
 ## 2.11.1 - 2026-12-23
 
 - When a Basalt server cannot load its model after a pause, GamePause now says why if the server tells it, for example how much GPU memory is missing, and where the server's log is. It used to say only that the server reported an error.
